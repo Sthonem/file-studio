@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+dist/
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+dist-release/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
