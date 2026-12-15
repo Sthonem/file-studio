@@ -278,12 +278,13 @@ jobs:
       - name: Publish Merged SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
           WIN_SHA: ${{ needs.build-windows.outputs.sha256_lines }}
           MAC_SHA: ${{ needs.build-macos.outputs.sha256_lines }}
           LINUX_SHA: ${{ needs.build-linux.outputs.sha256_lines }}
         run: |
-          printf '%s\n%s\n%s\n' "$WIN_SHA" "$MAC_SHA" "$LINUX_SHA" | grep -v '^[[:space:]]*$' > SHA256SUMS.txt
+          printf '%s\n%s\n%s\n' "$WIN_SHA" "$MAC_SHA" "$LINUX_SHA" | grep -v '^[[:space:]]*$' | sed 's/  File Studio_/  File.Studio_/g' > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | "\(.name) (\(.size) bytes)"'
+          gh release upload "$RELEASE_TAG" SHA256SUMS.txt --repo "$GH_REPO" --clobber
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets --jq '.assets[] | "\(.name) (\(.size) bytes)"'
