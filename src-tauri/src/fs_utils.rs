@@ -163,7 +163,10 @@ pub fn is_protected_system_path(path: &Path) -> bool {
 
     #[cfg(not(windows))]
     {
-        if norm == "/" {
+        if matches!(
+            norm.as_str(),
+            "/" | "/var" | "/private" | "/private/var" | "/tmp" | "/users" | "/home"
+        ) {
             return true;
         }
         let protected_prefixes = [
@@ -171,10 +174,20 @@ pub fn is_protected_system_path(path: &Path) -> bool {
             "/sbin",
             "/usr",
             "/etc",
-            "/var",
+            "/private/etc",
             "/lib",
+            "/lib64",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
             "/system",
             "/library",
+            "/var/db",
+            "/var/root",
+            "/var/log",
+            "/private/var/db",
+            "/private/var/root",
         ];
         for pref in protected_prefixes {
             if norm == pref || norm.starts_with(&format!("{}/", pref)) {
