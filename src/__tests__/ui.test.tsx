@@ -305,7 +305,7 @@ function setupMockBackend() {
         return [{ protocol: 'TCP', localAddress: '127.0.0.1', port: 1420, pid: 4321, processName: 'demo-worker.exe' }];
       case 'run_self_check':
         return {
-          version: '1.4.1',
+          version: '1.4.2',
           passed: 8,
           total: 8,
           items: [{ id: 'temp_io', label: 'Temp I/O', status: 'ok', detail: 'OK' }],

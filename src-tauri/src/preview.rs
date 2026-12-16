@@ -151,25 +151,17 @@ fn parse_xml_text_nodes(xml_bytes: &[u8], para_tag: &str, max_chars: usize) -> S
 }
 
 pub fn extract_pdf_text_snippet(path: &Path, max_pages: usize, max_chars: usize) -> Result<(usize, String), String> {
-    let doc = lopdf::Document::load(path).map_err(|e| e.to_string())?;
-    let pages = doc.get_pages();
-    let total_pages = pages.len();
-    let page_nums: Vec<u32> = pages.keys().copied().take(max_pages).collect();
     let mut out = String::new();
-    for pno in page_nums {
-        if out.len() >= max_chars {
-            break;
-        }
-        if let Ok(txt) = doc.extract_text(&[pno]) {
-            let trimmed = txt.trim();
-            if !trimmed.is_empty() {
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(&format!("[Sayfa {}]\n{}", pno, trimmed));
+    let summary = crate::pdf_reader::extract_pdf_pages(path, None, Some(max_pages), |pno, txt| {
+        let trimmed = txt.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
             }
+            out.push_str(&format!("[Sayfa {}]\n{}", pno, trimmed));
         }
-    }
+        out.len() < max_chars
+    })?;
     if out.len() > max_chars {
         let mut cut = max_chars;
         while cut > 0 && !out.is_char_boundary(cut) {
@@ -177,7 +169,7 @@ pub fn extract_pdf_text_snippet(path: &Path, max_pages: usize, max_chars: usize)
         }
         out.truncate(cut);
     }
-    Ok((total_pages, out))
+    Ok((summary.total_pages, out))
 }
 
 #[tauri::command]

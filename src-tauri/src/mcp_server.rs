@@ -556,19 +556,60 @@ fn filter_obj_fields(val: Value, fields: &[String]) -> Value {
 }
 
 fn rel_from_any_root(candidate: &str, roots: &[PathBuf]) -> String {
-    let cp = Path::new(candidate);
+    let cp = strip_unc_prefix(Path::new(candidate));
     for r in roots {
-        if let Ok(rel) = cp.strip_prefix(r) {
+        let rr = strip_unc_prefix(r);
+        if let Ok(rel) = cp.strip_prefix(&rr) {
             let s = rel.to_string_lossy().replace('\\', "/");
-            if !s.is_empty() {
-                return s;
-            }
+            return if s.is_empty() {
+                ".".to_string()
+            } else {
+                s
+            };
         }
     }
     candidate.to_string()
 }
 
+fn relativize_single_root_fields(val: &mut Value, roots: &[PathBuf]) {
+    if roots.len() != 1 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(Value::String(s)) = map.get_mut("path") {
+                *s = rel_from_any_root(s, roots);
+            }
+            for (k, v) in map.iter_mut() {
+                if k == "filesUnreadableSamples" {
+                    if let Value::Array(arr) = v {
+                        for el in arr.iter_mut() {
+                            if let Value::String(s) = el {
+                                *s = rel_from_any_root(s, roots);
+                            }
+                        }
+                    }
+                } else {
+                    relativize_single_root_fields(v, roots);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                relativize_single_root_fields(v, roots);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, String> {
+    let mut out = dispatch_tool_inner(name, args, cfg)?;
+    relativize_single_root_fields(&mut out, &cfg.allowed_roots);
+    Ok(out)
+}
+
+fn dispatch_tool_inner(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, String> {
     if cfg.read_only
         && matches!(
             name,

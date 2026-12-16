@@ -5,6 +5,7 @@ pub mod doc_ops;
 pub mod explorer;
 pub mod fs_utils;
 pub mod mcp_server;
+pub mod pdf_reader;
 pub mod preview;
 pub mod search;
 pub mod system_ops;
@@ -1089,7 +1090,7 @@ mod tests {
             "pageRange": "90"
         }));
         assert_eq!(r_pdf["pageCount"], 100);
-        assert_eq!(r_pdf["pagesReturned"], serde_json::json!([90]));
+        assert_eq!(r_pdf["pagesReturned"], "90");
         assert!(r_pdf["text"].as_str().unwrap().contains("PAGE_90_NEEDLE"));
 
         // Ranged Excel read: rows 3390..3410 -> 21 rows + ISO date formatting
@@ -1205,7 +1206,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
         let ver = init_resp["result"]["serverInfo"]["version"].as_str().unwrap();
-        assert!(ver.starts_with("1.4.1+"), "Unexpected version: {}", ver);
+        assert!(ver.starts_with("1.4.2+"), "Unexpected version: {}", ver);
 
         // E7: batch sha256 + blake3
         let hash_req = serde_json::json!({
@@ -1269,5 +1270,93 @@ mod tests {
         assert_eq!(fs::read_to_string(att_dir.join("inv.txt")).unwrap(), "msg-att-bytes");
         let rw_att2 = mcp_server::handle_mcp_request(&ext_att_req, &cfg_rw).unwrap();
         assert_eq!(rw_att2["result"]["isError"], true);
+    }
+
+    #[test]
+    fn test_k1_k2_k4_k5_pdfium_unreadable_cli_index_and_compact_coverage() {
+        assert_eq!(
+            pdf_reader::pdf_backend_name(),
+            "pdfium",
+            "Expected PDFium native backend in test environment"
+        );
+
+        let tmp = TempDir::new("fs_k1_k2_k4_k5");
+        let good_pdf = tmp.path.join("good.pdf");
+        write_synthetic_text_pdf(&good_pdf, &["Page 1 VALID_K1_NEEDLE", "Page 2 clean"]);
+
+        // 4 corrupt documents across PDF, XLSX, DOCX, MSG
+        fs::write(tmp.path.join("bozuk1.pdf"), b"%PDF-1.4\ncorrupt-payload-without-xref").unwrap();
+        fs::write(tmp.path.join("bozuk2.xlsx"), b"not-a-valid-zip-xlsx").unwrap();
+        fs::write(tmp.path.join("bozuk3.docx"), b"not-a-valid-zip-docx").unwrap();
+        fs::write(tmp.path.join("bozuk4.msg"), b"not-a-valid-cfbf-msg").unwrap();
+
+        let cfg = mcp_server::McpConfig::from_roots(true, vec![tmp.path.to_string_lossy().to_string()]);
+        let call_tool = |id: u64, name: &str, arguments: serde_json::Value| -> serde_json::Value {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string();
+            let resp = mcp_server::handle_mcp_request(&req, &cfg).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "Tool {} failed: {}", name, resp);
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // K1/K2/K5: search_files counts valid PDF in filesContentSearched, excludes 4 corrupt files into filesUnreadable,
+        // caps samples at 3 root-relative entries, and omits zero-value keys.
+        let srch = call_tool(1, "search_files", serde_json::json!({
+            "roots": [tmp.path.to_string_lossy()],
+            "query": "VALID_K1_NEEDLE",
+            "mode": "content"
+        }));
+        assert_eq!(srch["matchedCount"], 1);
+        let cov = srch["coverage"].as_object().unwrap();
+        assert_eq!(cov["filesContentSearched"], 1);
+        assert_eq!(cov["filesUnreadable"], 4);
+        assert_eq!(cov["pdfEngine"], "pdfium");
+        assert!(!cov.contains_key("pdfPagesBeyondLimit"));
+        assert!(!cov.contains_key("skippedCloudCount"));
+        let samples = cov["filesUnreadableSamples"].as_array().unwrap();
+        assert_eq!(samples.len(), 3);
+        for s in samples {
+            let st = s.as_str().unwrap();
+            assert!(!st.contains(":\\"), "Expected root-relative sample, got {}", st);
+        }
+
+        // K5: read_document_text returns root-relative path and string pagesReturned ("1")
+        let r_good = call_tool(2, "read_document_text", serde_json::json!({
+            "path": good_pdf.to_string_lossy(),
+            "pageRange": "1"
+        }));
+        assert_eq!(r_good["path"], "good.pdf");
+        assert_eq!(r_good["pagesReturned"], "1");
+        assert_eq!(r_good["pdfEngine"], "pdfium");
+        assert!(r_good.get("pagesNoText").is_none());
+
+        // K2/K5: find_in_documents also tracks unreadable files cleanly
+        let fid = call_tool(3, "find_in_documents", serde_json::json!({
+            "root": tmp.path.to_string_lossy(),
+            "queries": ["VALID_K1_NEEDLE"]
+        }));
+        assert_eq!(fid["matchedCount"], 1);
+        assert_eq!(fid["coverage"]["filesUnreadable"], 4);
+        assert!(fid["coverage"]["filesUnreadableSamples"].as_array().unwrap().len() <= 3);
+
+        // K4: index build populates name index and search_files uses it
+        search::build_search_index_into_state(
+            vec![tmp.path.to_string_lossy().to_string()],
+            &cfg.index_state,
+        )
+        .unwrap();
+        let name_idx = call_tool(4, "search_files", serde_json::json!({
+            "roots": [tmp.path.to_string_lossy()],
+            "query": "good",
+            "mode": "name",
+            "useIndex": true
+        }));
+        assert_eq!(name_idx["matchedCount"], 1);
+        assert_eq!(name_idx["coverage"]["usedNameIndex"], true);
     }
 }

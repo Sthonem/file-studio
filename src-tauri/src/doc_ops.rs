@@ -18,6 +18,34 @@ use std::time::Instant;
 
 // ---------- Shared helpers ----------
 
+pub fn format_u32_ranges(nums: &[u32]) -> String {
+    if nums.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = nums[0];
+    let mut prev = nums[0];
+    for &n in &nums[1..] {
+        if n == prev + 1 {
+            prev = n;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{}-{}", start, prev));
+            }
+            start = n;
+            prev = n;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{}-{}", start, prev));
+    }
+    parts.join(",")
+}
+
 pub fn parse_1based_ranges(spec: Option<&str>, total: usize) -> Vec<usize> {
     if total == 0 {
         return Vec::new();
@@ -991,76 +1019,107 @@ pub fn read_document_ranged(params: ReadDocParams) -> Result<Value, String> {
     let path_str = params.path.to_string_lossy().to_string();
 
     if ext == "pdf" {
-        let doc = lopdf::Document::load(&params.path)
-            .map_err(|e| format!("PDF okunamadı: {}", e))?;
-        let pages_map = doc.get_pages();
-        let total_pages = pages_map.len();
-        let target_pages = parse_1based_ranges(params.page_range.as_deref(), total_pages);
+        let mut total_pages_seen = 0usize;
         let mut out = String::new();
         let mut pages_returned: Vec<u32> = Vec::new();
         let mut pages_no_text: Vec<u32> = Vec::new();
         let mut truncated = false;
         let mut next_offset: Option<usize> = None;
 
-        for (pos, pno_usize) in target_pages.iter().enumerate() {
-            let pno = *pno_usize as u32;
-            let txt = doc.extract_text(&[pno]).unwrap_or_default();
-            let trimmed = txt.trim();
-            let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
-            if non_ws < 10 {
-                pages_no_text.push(pno);
-            }
-            let block = if trimmed.is_empty() {
-                format!("[Sayfa {}]\n(metin katmanı yok / taranmış sayfa)", pno)
-            } else {
-                format!("[Sayfa {}]\n{}", pno, trimmed)
-            };
-            let add_len = block.chars().count() + if out.is_empty() { 0 } else { 2 };
-            if !out.is_empty() && out.chars().count() + add_len > max_chars {
-                truncated = true;
-                next_offset = Some(*pno_usize);
-                break;
-            }
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            if out.is_empty() && block.chars().count() > max_chars {
-                let (sliced, _) = utf8_truncate_with_flag(&block, max_chars);
-                out.push_str(&sliced);
-                pages_returned.push(pno);
-                truncated = true;
-                if pos + 1 < target_pages.len() {
-                    next_offset = Some(target_pages[pos + 1]);
-                }
-                break;
-            }
-            out.push_str(&block);
-            pages_returned.push(pno);
-        }
-
-        let is_scanned = !target_pages.is_empty() && pages_no_text.len() == pages_returned.len() && pages_returned.iter().all(|p| pages_no_text.contains(p));
-        let warning = if !pages_no_text.is_empty() {
-            Some(format!(
-                "{} sayfada gömülü metin katmanı bulunamadı (taranmış/OCR'sız).",
-                pages_no_text.len()
-            ))
+        let wanted: Option<Vec<usize>> = if let Some(ref pr) = params.page_range {
+            let probe = crate::pdf_reader::extract_pdf_pages(&params.path, Some(&[]), Some(0), |_, _| false)?;
+            total_pages_seen = probe.total_pages;
+            Some(parse_1based_ranges(Some(pr.as_str()), probe.total_pages))
         } else {
             None
         };
 
-        return Ok(json!({
-            "path": path_str,
-            "kind": "pdf",
-            "size": size,
-            "pageCount": total_pages,
-            "pagesReturned": pages_returned,
-            "pagesNoText": pages_no_text,
-            "isScannedPdf": is_scanned,
-            "warning": warning,
-            "text": out,
-            "truncated": truncated,
-            "nextOffset": next_offset,
-        }));
+        let mut hit_cap = false;
+        let walk = crate::pdf_reader::extract_pdf_pages(
+            &params.path,
+            wanted.as_deref(),
+            None,
+            |pno, txt| {
+                if hit_cap {
+                    next_offset = Some(pno as usize);
+                    return false;
+                }
+                let trimmed = txt.trim();
+                let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+                if non_ws < 10 {
+                    pages_no_text.push(pno);
+                }
+                let block = if trimmed.is_empty() {
+                    format!("[Sayfa {}]\n(metin katmanı yok)", pno)
+                } else {
+                    format!("[Sayfa {}]\n{}", pno, trimmed)
+                };
+                let add_len = block.chars().count() + if out.is_empty() { 0 } else { 2 };
+                if !out.is_empty() && out.chars().count() + add_len > max_chars {
+                    truncated = true;
+                    next_offset = Some(pno as usize);
+                    return false;
+                }
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                if out.is_empty() && block.chars().count() > max_chars {
+                    let (sliced, _) = utf8_truncate_with_flag(&block, max_chars);
+                    out.push_str(&sliced);
+                    pages_returned.push(pno);
+                    truncated = true;
+                    hit_cap = true;
+                    return true;
+                }
+                out.push_str(&block);
+                pages_returned.push(pno);
+                true
+            },
+        )?;
+        let total_pages = if total_pages_seen > 0 { total_pages_seen } else { walk.total_pages };
+
+        let target_count = wanted.as_ref().map(|w| w.len()).unwrap_or(total_pages);
+        let is_scanned = target_count > 0
+            && !pages_returned.is_empty()
+            && pages_no_text.len() == pages_returned.len()
+            && pages_returned.iter().all(|p| pages_no_text.contains(p));
+        let pdf_is_pdfium = walk.backend == "pdfium";
+        let warning = if !pages_no_text.is_empty() {
+            Some(if pdf_is_pdfium {
+                format!(
+                    "{} sayfada gömülü metin katmanı bulunamadı (taranmış/OCR'sız).",
+                    pages_no_text.len()
+                )
+            } else {
+                format!(
+                    "{} sayfadan metin çıkarılamadı (taranmış olabilir veya PDFium yüklü değil).",
+                    pages_no_text.len()
+                )
+            })
+        } else {
+            None
+        };
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("path".to_string(), json!(path_str));
+        obj.insert("kind".to_string(), json!("pdf"));
+        obj.insert("pdfEngine".to_string(), json!(walk.backend));
+        obj.insert("size".to_string(), json!(size));
+        obj.insert("pageCount".to_string(), json!(total_pages));
+        obj.insert("pagesReturned".to_string(), json!(format_u32_ranges(&pages_returned)));
+        if !pages_no_text.is_empty() {
+            obj.insert("pagesNoText".to_string(), json!(format_u32_ranges(&pages_no_text)));
+        }
+        obj.insert("isScannedPdf".to_string(), json!(is_scanned));
+        if let Some(w) = warning {
+            obj.insert("warning".to_string(), json!(w));
+        }
+        obj.insert("text".to_string(), json!(out));
+        obj.insert("truncated".to_string(), json!(truncated));
+        if let Some(no) = next_offset {
+            obj.insert("nextOffset".to_string(), json!(no));
+        }
+        return Ok(serde_json::Value::Object(obj));
     }
 
     if matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods") {
@@ -1889,7 +1948,9 @@ fn build_context_snippet(text: &str, start: usize, end: usize, ctx_chars: usize)
 struct PerFileScanResult {
     hits: Vec<DocHit>,
     content_searched: bool,
+    unreadable_ext: Option<String>,
     skipped_unsupported_ext: Option<String>,
+    pdf_engine: Option<&'static str>,
     pdf_pages_searched: usize,
     pdf_pages_no_text: usize,
     pdf_pages_beyond_limit: usize,
@@ -1935,88 +1996,112 @@ fn scan_single_file_multi(
         "txt" | "md" | "json" | "csv" | "tsv" | "xml" | "html" | "htm" | "log" | "yml"
         | "yaml" | "toml" | "ini" | "cfg" | "py" | "ts" | "tsx" | "js" | "jsx" | "rs" | "css"
         | "sql" | "sh" | "ps1" => {
-            res.content_searched = true;
+            let ext_lbl = format!(".{}", ext);
             let Ok(f) = File::open(path) else {
+                res.unreadable_ext = Some(ext_lbl);
                 return res;
             };
-            let mut buf = Vec::new();
-            if let Some(limit) = params.max_plain_read_bytes {
-                let mut take = f.take((limit + 1) as u64);
-                if take.read_to_end(&mut buf).is_err() {
-                    return res;
-                }
-                if buf.len() > limit {
-                    buf.truncate(limit);
-                    res.plain_bytes_truncated = true;
-                }
-            } else {
-                let mut reader = BufReader::new(f);
-                if reader.read_to_end(&mut buf).is_err() {
-                    return res;
-                }
-            }
-            let content = String::from_utf8_lossy(&buf);
-            for (idx, line) in content.lines().enumerate() {
+            let mut reader = BufReader::new(f);
+            let mut line_buf = Vec::new();
+            let mut bytes_read = 0usize;
+            let mut line_no = 0usize;
+            loop {
                 if res.hits.len() >= max_per_file {
                     break;
                 }
-                for (q_str, m) in matchers {
-                    for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
-                        push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("l.{}", idx + 1), line, s, e);
-                        if res.hits.len() >= max_per_file {
-                            break;
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(limit) = params.max_plain_read_bytes {
+                            if bytes_read >= limit {
+                                res.plain_bytes_truncated = true;
+                                break;
+                            }
+                            if bytes_read + n > limit {
+                                line_buf.truncate(limit - bytes_read);
+                                res.plain_bytes_truncated = true;
+                            }
                         }
-                    }
-                    if res.hits.len() >= max_per_file {
-                        break;
-                    }
-                }
-            }
-        }
-        "pdf" => {
-            res.content_searched = true;
-            let Ok(doc) = lopdf::Document::load(path) else {
-                return res;
-            };
-            let pages = doc.get_pages();
-            let total_pages = pages.len();
-            let take_pages = params.max_pages_per_pdf.unwrap_or(total_pages);
-            if total_pages > take_pages {
-                res.pdf_pages_beyond_limit += total_pages - take_pages;
-            }
-            let mut total_non_ws = 0usize;
-            for pno in pages.keys().copied().take(take_pages) {
-                res.pdf_pages_searched += 1;
-                let txt = doc.extract_text(&[pno]).unwrap_or_default();
-                let non_ws = txt.chars().filter(|c| !c.is_whitespace()).count();
-                total_non_ws += non_ws;
-                if non_ws < 10 {
-                    res.pdf_pages_no_text += 1;
-                    continue;
-                }
-                if res.hits.len() < max_per_file {
-                    for (q_str, m) in matchers {
-                        for (s, e) in find_all_spans(m, &txt, max_per_file - res.hits.len()) {
-                            push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("s.{}", pno), &txt, s, e);
+                        bytes_read += n;
+                        line_no += 1;
+                        let line_cow = String::from_utf8_lossy(&line_buf);
+                        let line = line_cow.trim_end_matches(['\r', '\n']);
+                        for (q_str, m) in matchers {
+                            for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
+                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("l.{}", line_no), line, s, e);
+                                if res.hits.len() >= max_per_file {
+                                    break;
+                                }
+                            }
                             if res.hits.len() >= max_per_file {
                                 break;
                             }
                         }
-                        if res.hits.len() >= max_per_file {
-                            break;
+                    }
+                    Err(_) => {
+                        if line_no == 0 {
+                            res.unreadable_ext = Some(ext_lbl);
+                            return res;
                         }
+                        break;
                     }
                 }
             }
-            if total_pages > 0 && total_non_ws < 20 {
-                res.pdf_scanned_no_text = true;
+            res.content_searched = true;
+        }
+        "pdf" => {
+            let mut total_non_ws = 0usize;
+            let mut pages_no_text = 0usize;
+            let walk_res = crate::pdf_reader::extract_pdf_pages(
+                path,
+                None,
+                params.max_pages_per_pdf,
+                |pno, txt| {
+                    let non_ws = txt.chars().filter(|c| !c.is_whitespace()).count();
+                    total_non_ws += non_ws;
+                    if non_ws < 10 {
+                        pages_no_text += 1;
+                        return true;
+                    }
+                    if res.hits.len() < max_per_file {
+                        for (q_str, m) in matchers {
+                            for (s, e) in find_all_spans(m, &txt, max_per_file - res.hits.len()) {
+                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("s.{}", pno), &txt, s, e);
+                                if res.hits.len() >= max_per_file {
+                                    break;
+                                }
+                            }
+                            if res.hits.len() >= max_per_file {
+                                break;
+                            }
+                        }
+                    }
+                    res.hits.len() < max_per_file
+                },
+            );
+            match walk_res {
+                Ok(summary) => {
+                    res.content_searched = true;
+                    res.pdf_engine = Some(summary.backend);
+                    res.pdf_pages_searched = summary.pages_visited;
+                    res.pdf_pages_no_text = pages_no_text;
+                    res.pdf_pages_beyond_limit = summary.pages_beyond_limit;
+                    if summary.total_pages > 0 && res.hits.is_empty() && total_non_ws < 20 {
+                        res.pdf_scanned_no_text = true;
+                    }
+                }
+                Err(_) => {
+                    res.unreadable_ext = Some(".pdf".to_string());
+                }
             }
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
-            res.content_searched = true;
             let Ok(mut wb) = open_workbook_auto(path) else {
+                res.unreadable_ext = Some(format!(".{}", ext));
                 return res;
             };
+            res.content_searched = true;
             let sheet_names = wb.sheet_names().to_vec();
             let take_sheets = params.max_sheets.unwrap_or(sheet_names.len());
             if sheet_names.len() > take_sheets {
@@ -2073,57 +2158,38 @@ fn scan_single_file_multi(
             }
         }
         "docx" => {
-            res.content_searched = true;
-            if let Ok(txt) = extract_docx_text(path, 2_000_000) {
-                for (idx, line) in txt.lines().enumerate() {
-                    if res.hits.len() >= max_per_file {
-                        break;
-                    }
-                    for (q_str, m) in matchers {
-                        for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
-                            push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("p.{}", idx + 1), line, s, e);
+            match extract_docx_text(path, 2_000_000) {
+                Ok(txt) => {
+                    res.content_searched = true;
+                    for (idx, line) in txt.lines().enumerate() {
+                        if res.hits.len() >= max_per_file {
+                            break;
+                        }
+                        for (q_str, m) in matchers {
+                            for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
+                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("p.{}", idx + 1), line, s, e);
+                                if res.hits.len() >= max_per_file {
+                                    break;
+                                }
+                            }
                             if res.hits.len() >= max_per_file {
                                 break;
                             }
                         }
-                        if res.hits.len() >= max_per_file {
-                            break;
-                        }
                     }
+                }
+                Err(_) => {
+                    res.unreadable_ext = Some(".docx".to_string());
                 }
             }
         }
         "pptx" => {
-            res.content_searched = true;
-            if let Ok(txt) = extract_pptx_text(path, 2_000_000) {
-                for (q_str, m) in matchers {
-                    for (s, e) in find_all_spans(m, &txt, max_per_file - res.hits.len()) {
-                        push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, "sl".to_string(), &txt, s, e);
-                        if res.hits.len() >= max_per_file {
-                            break;
-                        }
-                    }
-                    if res.hits.len() >= max_per_file {
-                        break;
-                    }
-                }
-            }
-        }
-        "msg" | "eml" => {
-            res.content_searched = true;
-            if let Ok(txt) = extract_mail_searchable_text(path, ext) {
-                for (idx, line) in txt.lines().enumerate() {
-                    if res.hits.len() >= max_per_file {
-                        break;
-                    }
+            match extract_pptx_text(path, 2_000_000) {
+                Ok(txt) => {
+                    res.content_searched = true;
                     for (q_str, m) in matchers {
-                        for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
-                            let loc = if idx <= 5 {
-                                "mail:header".to_string()
-                            } else {
-                                format!("mail:l.{}", idx + 1)
-                            };
-                            push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, loc, line, s, e);
+                        for (s, e) in find_all_spans(m, &txt, max_per_file - res.hits.len()) {
+                            push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, "sl".to_string(), &txt, s, e);
                             if res.hits.len() >= max_per_file {
                                 break;
                             }
@@ -2132,6 +2198,40 @@ fn scan_single_file_multi(
                             break;
                         }
                     }
+                }
+                Err(_) => {
+                    res.unreadable_ext = Some(".pptx".to_string());
+                }
+            }
+        }
+        "msg" | "eml" => {
+            match extract_mail_searchable_text(path, ext) {
+                Ok(txt) => {
+                    res.content_searched = true;
+                    for (idx, line) in txt.lines().enumerate() {
+                        if res.hits.len() >= max_per_file {
+                            break;
+                        }
+                        for (q_str, m) in matchers {
+                            for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
+                                let loc = if idx <= 5 {
+                                    "mail:header".to_string()
+                                } else {
+                                    format!("mail:l.{}", idx + 1)
+                                };
+                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, loc, line, s, e);
+                                if res.hits.len() >= max_per_file {
+                                    break;
+                                }
+                            }
+                            if res.hits.len() >= max_per_file {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    res.unreadable_ext = Some(format!(".{}", ext));
                 }
             }
         }
@@ -2148,9 +2248,26 @@ fn scan_single_file_multi(
 }
 
 fn push_sample(samples: &mut Vec<String>, val: String) {
-    if samples.len() < 5 && !samples.contains(&val) {
+    if samples.len() < 3 && !samples.contains(&val) {
         samples.push(val);
     }
+}
+
+fn find_in_docs_common_root(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|p| if p.is_dir() { Some(p.clone()) } else { p.parent().map(|pp| pp.to_path_buf()) })
+        .collect();
+    let first = dirs.pop()?;
+    let mut common = first;
+    for d in dirs {
+        while !d.starts_with(&common) {
+            if !common.pop() {
+                return None;
+            }
+        }
+    }
+    Some(common)
 }
 
 pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
@@ -2229,7 +2346,15 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
     }
 
     let mut coverage = SearchCoverage::default();
-    let mut ready_files: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut normal_files: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut large_files: Vec<(PathBuf, String, String)> = Vec::new();
+    let common_base = if root_ref.is_none() {
+        find_in_docs_common_root(&candidate_paths)
+    } else {
+        None
+    };
+    let rel_base = root_ref.or(common_base.as_deref());
+    const LARGE_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
 
     for p in candidate_paths {
         let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -2249,7 +2374,7 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
         if !ext_filter.is_empty() && !ext_filter.contains(&ext) {
             continue;
         }
-        let disp = relative_display_path(&p, root_ref);
+        let disp = relative_display_path(&p, rel_base);
         coverage.files_seen += 1;
         if is_cloud_placeholder_meta(&meta) {
             coverage.skipped_cloud += 1;
@@ -2263,7 +2388,11 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
                 continue;
             }
         }
-        ready_files.push((p, disp, ext));
+        if meta.len() > LARGE_FILE_THRESHOLD {
+            large_files.push((p, disp, ext));
+        } else {
+            normal_files.push((p, disp, ext));
+        }
     }
 
     let mut incomplete = false;
@@ -2271,7 +2400,58 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
     let mut all_hits: Vec<DocHit> = Vec::new();
     let mut skipped_scanned_pdf_count = 0usize;
 
-    for chunk in ready_files.chunks(chunk_size) {
+    fn merge_per_file_scan(
+        coverage: &mut SearchCoverage,
+        skipped_scanned_pdf_count: &mut usize,
+        all_hits: &mut Vec<DocHit>,
+        disp: String,
+        r: PerFileScanResult,
+    ) {
+        if r.content_searched {
+            coverage.files_content_searched += 1;
+        }
+        if let Some(bad_ext) = r.unreadable_ext {
+            coverage.files_unreadable += 1;
+            *coverage.files_unreadable_by_ext.entry(bad_ext).or_insert(0) += 1;
+            push_sample(&mut coverage.files_unreadable_samples, disp.clone());
+        }
+        if let Some(uext) = r.skipped_unsupported_ext {
+            *coverage.skipped_unsupported_type.entry(uext).or_insert(0) += 1;
+        }
+        if let Some(eng) = r.pdf_engine {
+            coverage.pdf_engine = Some(eng.to_string());
+        }
+        coverage.pdf_pages_searched += r.pdf_pages_searched;
+        if r.pdf_pages_no_text > 0 {
+            coverage.pdf_pages_no_text += r.pdf_pages_no_text;
+            push_sample(&mut coverage.pdf_pages_no_text_samples, disp.clone());
+        }
+        if r.pdf_scanned_no_text {
+            *skipped_scanned_pdf_count += 1;
+        }
+        if r.pdf_pages_beyond_limit > 0 {
+            coverage.pdf_pages_beyond_limit += r.pdf_pages_beyond_limit;
+            push_sample(&mut coverage.pdf_pages_beyond_limit_samples, disp.clone());
+        }
+        coverage.sheets_searched += r.sheets_searched;
+        if r.sheets_beyond_limit > 0 {
+            coverage.sheets_beyond_limit += r.sheets_beyond_limit;
+            push_sample(&mut coverage.sheets_beyond_limit_samples, disp.clone());
+        }
+        if r.sheets_row_truncated {
+            coverage.sheets_row_truncated += 1;
+            push_sample(&mut coverage.sheets_row_truncated_samples, disp.clone());
+        }
+        if r.plain_bytes_truncated {
+            coverage.plain_bytes_truncated += 1;
+            push_sample(&mut coverage.plain_bytes_truncated_samples, disp);
+        }
+        for h in r.hits {
+            all_hits.push(h);
+        }
+    }
+
+    for chunk in normal_files.chunks(chunk_size) {
         if let Some(budget) = params.time_budget_ms {
             if t0.elapsed().as_millis() as u64 >= budget {
                 incomplete = true;
@@ -2287,43 +2467,39 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
             .collect();
 
         for (disp, r) in chunk_res {
-            if r.content_searched {
-                coverage.files_content_searched += 1;
-            }
-            if let Some(uext) = r.skipped_unsupported_ext {
-                *coverage.skipped_unsupported_type.entry(uext).or_insert(0) += 1;
-            }
-            coverage.pdf_pages_searched += r.pdf_pages_searched;
-            if r.pdf_pages_no_text > 0 {
-                coverage.pdf_pages_no_text += r.pdf_pages_no_text;
-                push_sample(&mut coverage.pdf_pages_no_text_samples, disp.clone());
-            }
-            if r.pdf_scanned_no_text {
-                skipped_scanned_pdf_count += 1;
-            }
-            if r.pdf_pages_beyond_limit > 0 {
-                coverage.pdf_pages_beyond_limit += r.pdf_pages_beyond_limit;
-                push_sample(&mut coverage.pdf_pages_beyond_limit_samples, disp.clone());
-            }
-            coverage.sheets_searched += r.sheets_searched;
-            if r.sheets_beyond_limit > 0 {
-                coverage.sheets_beyond_limit += r.sheets_beyond_limit;
-                push_sample(&mut coverage.sheets_beyond_limit_samples, disp.clone());
-            }
-            if r.sheets_row_truncated {
-                coverage.sheets_row_truncated += 1;
-                push_sample(&mut coverage.sheets_row_truncated_samples, disp.clone());
-            }
-            if r.plain_bytes_truncated {
-                coverage.plain_bytes_truncated += 1;
-                push_sample(&mut coverage.plain_bytes_truncated_samples, disp.clone());
-            }
-            for h in r.hits {
-                all_hits.push(h);
-            }
+            merge_per_file_scan(
+                &mut coverage,
+                &mut skipped_scanned_pdf_count,
+                &mut all_hits,
+                disp,
+                r,
+            );
         }
         if all_hits.len() >= params.max_hits {
             break;
+        }
+    }
+
+    // Large files (>10 MiB) run serially one-by-one so concurrent buffers never spike memory
+    if !incomplete && all_hits.len() < params.max_hits {
+        for (p, disp, ext) in large_files {
+            if let Some(budget) = params.time_budget_ms {
+                if t0.elapsed().as_millis() as u64 >= budget {
+                    incomplete = true;
+                    break;
+                }
+            }
+            let r = scan_single_file_multi(&p, &disp, &ext, &matchers, &params);
+            merge_per_file_scan(
+                &mut coverage,
+                &mut skipped_scanned_pdf_count,
+                &mut all_hits,
+                disp,
+                r,
+            );
+            if all_hits.len() >= params.max_hits {
+                break;
+            }
         }
     }
 
@@ -2351,11 +2527,30 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
     }
 
     let mut warnings = Vec::new();
-    if coverage.pdf_pages_no_text > 0 {
+    let pdf_is_pdfium = coverage
+        .pdf_engine
+        .as_deref()
+        .unwrap_or_else(|| crate::pdf_reader::pdf_backend_name())
+        == "pdfium";
+    if coverage.files_unreadable > 0 {
         warnings.push(format!(
-            "{} PDF sayfasında ({} dosya) metin katmanı bulunamadı (taranmış/OCR'sız).",
-            coverage.pdf_pages_no_text, skipped_scanned_pdf_count
+            "{} dosya okunamadı veya bozuk olduğu için içerik aramasına girmedi.",
+            coverage.files_unreadable
         ));
+    }
+    if coverage.pdf_pages_no_text > 0 {
+        let msg = if pdf_is_pdfium {
+            format!(
+                "{} PDF sayfasında ({} dosya) metin katmanı bulunamadı (taranmış/OCR'sız).",
+                coverage.pdf_pages_no_text, skipped_scanned_pdf_count
+            )
+        } else {
+            format!(
+                "{} PDF sayfasından ({} dosya) metin çıkarılamadı (taranmış olabilir veya PDFium yüklü değil).",
+                coverage.pdf_pages_no_text, skipped_scanned_pdf_count
+            )
+        };
+        warnings.push(msg);
     }
     if coverage.skipped_too_large > 0 {
         warnings.push(format!(

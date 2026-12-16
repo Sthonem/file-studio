@@ -512,6 +512,19 @@ pub fn run_self_check() -> SelfCheckReport {
         detail: format!("{} MCP tools ready (stdio JSON-RPC 2.0 · --mcp)", mcp_tools),
     });
 
+    // 9. Streaming PDF text engine (PDFium / lopdf fallback)
+    let pdf_backend = crate::pdf_reader::pdf_backend_name();
+    items.push(SelfCheckItem {
+        id: "pdf_engine".to_string(),
+        label: "PDF Text Engine".to_string(),
+        status: if pdf_backend == "pdfium" { "ok" } else { "warn" }.to_string(),
+        detail: if pdf_backend == "pdfium" {
+            "PDFium native C++ text extractor active".to_string()
+        } else {
+            "lopdf pure-Rust fallback (pdfium.dll not detected)".to_string()
+        },
+    });
+
     let passed = items.iter().filter(|i| i.status == "ok").count();
     SelfCheckReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
