@@ -219,6 +219,8 @@ export interface SearchResponse {
   elapsedMs: number;
   truncated: boolean;
   cancelled: boolean;
+  incomplete?: boolean;
+  coverage?: Record<string, unknown>;
 }
 
 export interface TreeNode {

@@ -109,7 +109,7 @@ jobs:
           p = subprocess.run([sys.argv[1], '--mcp', '--read-only', '--allowed-roots', sys.argv[2]], input=payload, text=True, capture_output=True, encoding='utf-8', timeout=15)
           assert p.returncode == 0, p.stderr
           lines = [json.loads(l) for l in p.stdout.strip().splitlines() if l.strip()]
-          assert len(lines) == 3 and len(lines[1]['result']['tools']) == 10 and lines[2]['result']['isError'] is False
+          assert len(lines) == 3 and len(lines[1]['result']['tools']) == 14 and lines[2]['result']['isError'] is False
           print('WINDOWS_MCP_SMOKE=OK')
           " "$exe" "$PWD"
       - name: Generate Windows SHA-256 & Upload Release Assets
@@ -179,7 +179,7 @@ jobs:
           p = subprocess.run([sys.argv[1], "--mcp", "--read-only", "--allowed-roots", sys.argv[2]], input=payload, text=True, capture_output=True, encoding="utf-8", timeout=15)
           assert p.returncode == 0, p.stderr
           lines = [json.loads(l) for l in p.stdout.strip().splitlines() if l.strip()]
-          assert len(lines) == 3 and len(lines[1]["result"]["tools"]) == 10 and lines[2]["result"]["isError"] is False
+          assert len(lines) == 3 and len(lines[1]["result"]["tools"]) == 14 and lines[2]["result"]["isError"] is False
           print("MACOS_MCP_SMOKE=OK")
           ' "$EXE" "$PWD"
       - name: Generate macOS SHA-256 & Upload Release Assets
@@ -245,7 +245,7 @@ jobs:
           p = subprocess.run([sys.argv[1], "--mcp", "--read-only", "--allowed-roots", sys.argv[2]], input=payload, text=True, capture_output=True, encoding="utf-8", timeout=15)
           assert p.returncode == 0, p.stderr
           lines = [json.loads(l) for l in p.stdout.strip().splitlines() if l.strip()]
-          assert len(lines) == 3 and len(lines[1]["result"]["tools"]) == 10 and lines[2]["result"]["isError"] is False
+          assert len(lines) == 3 and len(lines[1]["result"]["tools"]) == 14 and lines[2]["result"]["isError"] is False
           print("LINUX_MCP_SMOKE=OK")
           ' "$EXE" "$PWD"
       - name: Generate Linux SHA-256 & Upload Release Assets

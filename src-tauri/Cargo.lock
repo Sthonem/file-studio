@@ -1191,11 +1191,12 @@ dependencies = [
 
 [[package]]
 name = "file-studio"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
  "calamine",
+ "cfb",
  "chrono",
  "dirs 6.0.0",
  "flate2",
@@ -1207,6 +1208,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust",
+ "sha2 0.10.9",
  "sysinfo",
  "tar",
  "tauri",

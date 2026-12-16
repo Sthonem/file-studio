@@ -1,3 +1,4 @@
+use crate::doc_ops::{extract_mail_searchable_text, format_calamine_cell};
 use crate::fs_utils::{
     classify_kind, is_cloud_placeholder_meta, is_hidden_entry, is_ignored_system_dir, modified_ms,
     normalize_for_compare,
@@ -8,9 +9,9 @@ use calamine::{open_workbook_auto, DataType, Reader as CalamineReader};
 use jwalk::WalkDir;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,23 +20,68 @@ use tauri::{AppHandle, Emitter, State};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const MAX_CONTENT_SEARCH_BYTES: u64 = 25 * 1024 * 1024;
-const MAX_PLAIN_READ_BYTES: usize = 2 * 1024 * 1024;
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
     pub roots: Vec<String>,
     pub query: String,
     pub mode: String, // "name" | "content" | "both"
+    #[serde(default)]
     pub use_regex: bool,
+    #[serde(default)]
     pub case_sensitive: bool,
+    #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default)]
     pub min_size: Option<u64>,
+    #[serde(default)]
     pub max_size: Option<u64>,
+    #[serde(default)]
     pub modified_days: Option<u64>,
+    #[serde(default)]
     pub include_hidden: bool,
+    #[serde(default)]
     pub max_results: Option<usize>,
+    #[serde(default)]
+    pub max_pages_per_pdf: Option<usize>,
+    #[serde(default)]
+    pub max_sheets: Option<usize>,
+    #[serde(default)]
+    pub max_rows_per_sheet: Option<usize>,
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_plain_read_bytes: Option<usize>,
+    #[serde(default)]
+    pub time_budget_ms: Option<u64>,
+    #[serde(default)]
+    pub use_index: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchCoverage {
+    pub files_seen: usize,
+    pub files_content_searched: usize,
+    pub skipped_too_large: usize,
+    pub skipped_too_large_samples: Vec<String>,
+    pub skipped_unsupported_type: BTreeMap<String, usize>,
+    pub pdf_pages_searched: usize,
+    pub pdf_pages_no_text: usize,
+    pub pdf_pages_no_text_samples: Vec<String>,
+    pub pdf_pages_beyond_limit: usize,
+    pub pdf_pages_beyond_limit_samples: Vec<String>,
+    pub sheets_searched: usize,
+    pub sheets_beyond_limit: usize,
+    pub sheets_beyond_limit_samples: Vec<String>,
+    pub sheets_row_truncated: usize,
+    pub sheets_row_truncated_samples: Vec<String>,
+    pub plain_bytes_truncated: usize,
+    pub plain_bytes_truncated_samples: Vec<String>,
+    pub skipped_cloud: usize,
+    pub skipped_cloud_samples: Vec<String>,
+    pub used_name_index: bool,
+    pub index_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +114,8 @@ pub struct SearchResponse {
     pub elapsed_ms: u64,
     pub truncated: bool,
     pub cancelled: bool,
+    pub incomplete: bool,
+    pub coverage: SearchCoverage,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,7 +148,7 @@ pub fn fold_tr_case(s: &str) -> String {
     out
 }
 
-fn fold_tr_with_byte_map(s: &str) -> (String, Vec<usize>) {
+pub fn fold_tr_with_byte_map(s: &str) -> (String, Vec<usize>) {
     let mut folded = String::with_capacity(s.len());
     let mut byte_map = Vec::with_capacity(s.len() + 1);
     for (orig_start, ch) in s.char_indices() {
@@ -160,7 +208,7 @@ fn fold_tr_with_byte_map(s: &str) -> (String, Vec<usize>) {
     (folded, byte_map)
 }
 
-fn normalize_tr_regex(pat: &str) -> String {
+pub fn normalize_tr_regex(pat: &str) -> String {
     let mut out = String::with_capacity(pat.len() * 2);
     let mut chars = pat.chars().peekable();
     let mut in_class = false;
@@ -195,13 +243,13 @@ fn normalize_tr_regex(pat: &str) -> String {
     out
 }
 
-enum Matcher {
+pub enum SearchMatcher {
     Literal { raw: String, lower: String, case_sensitive: bool },
     Regex(Regex),
 }
 
-impl Matcher {
-    fn build(query: &str, use_regex: bool, case_sensitive: bool) -> Result<Option<Self>, String> {
+impl SearchMatcher {
+    pub fn build(query: &str, use_regex: bool, case_sensitive: bool) -> Result<Option<Self>, String> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(None);
@@ -213,9 +261,9 @@ impl Matcher {
                 format!("(?i){}", normalize_tr_regex(q))
             };
             let re = Regex::new(&pat).map_err(|e| format!("Geçersiz Regex: {}", e))?;
-            Ok(Some(Matcher::Regex(re)))
+            Ok(Some(SearchMatcher::Regex(re)))
         } else {
-            Ok(Some(Matcher::Literal {
+            Ok(Some(SearchMatcher::Literal {
                 raw: q.to_string(),
                 lower: fold_tr_case(q),
                 case_sensitive,
@@ -223,10 +271,10 @@ impl Matcher {
         }
     }
 
-    fn find_span(&self, haystack: &str) -> Option<(usize, usize)> {
+    pub fn find_span(&self, haystack: &str) -> Option<(usize, usize)> {
         match self {
-            Matcher::Regex(re) => re.find(haystack).map(|m| (m.start(), m.end())),
-            Matcher::Literal {
+            SearchMatcher::Regex(re) => re.find(haystack).map(|m| (m.start(), m.end())),
+            SearchMatcher::Literal {
                 raw,
                 lower,
                 case_sensitive,
@@ -252,10 +300,19 @@ impl Matcher {
     }
 }
 
-enum ContentSearchOutcome {
-    Matched(String, String),
-    NoMatch,
-    ScannedPdfNoText,
+#[derive(Default)]
+struct ContentSearchResult {
+    hit: Option<(String, String)>,
+    content_searched: bool,
+    unsupported_ext: Option<String>,
+    pdf_pages_searched: usize,
+    pdf_pages_no_text: usize,
+    pdf_pages_beyond_limit: usize,
+    scanned_pdf_no_text: bool,
+    sheets_searched: usize,
+    sheets_beyond_limit: usize,
+    sheets_row_truncated: bool,
+    plain_bytes_truncated: bool,
 }
 
 fn make_snippet(text: &str, start: usize, end: usize) -> String {
@@ -274,101 +331,172 @@ fn make_snippet(text: &str, start: usize, end: usize) -> String {
     format!("{}{}{}", prefix, trimmed, suffix)
 }
 
-fn search_document_content(path: &Path, ext_no_dot: &str, matcher: &Matcher) -> ContentSearchOutcome {
+fn push_cov_sample(samples: &mut Vec<String>, path_str: &str) {
+    if samples.len() < 5 && !samples.iter().any(|s| s == path_str) {
+        samples.push(path_str.to_string());
+    }
+}
+
+fn search_document_content(
+    path: &Path,
+    ext_no_dot: &str,
+    matcher: &SearchMatcher,
+    params: &SearchParams,
+) -> ContentSearchResult {
+    let mut out = ContentSearchResult::default();
     match ext_no_dot {
-        "txt" | "md" | "json" | "csv" | "tsv" | "xml" | "html" | "htm" | "log" | "eml" | "yml"
+        "txt" | "md" | "json" | "csv" | "tsv" | "xml" | "html" | "htm" | "log" | "yml"
         | "yaml" | "toml" | "ini" | "cfg" | "py" | "ts" | "tsx" | "js" | "jsx" | "rs" | "css"
         | "sql" | "sh" | "ps1" => {
+            out.content_searched = true;
             let Ok(f) = File::open(path) else {
-                return ContentSearchOutcome::NoMatch;
+                return out;
             };
-            let mut limited = f.take(MAX_PLAIN_READ_BYTES as u64);
             let mut buf = Vec::new();
-            if limited.read_to_end(&mut buf).is_err() {
-                return ContentSearchOutcome::NoMatch;
+            if let Some(limit) = params.max_plain_read_bytes {
+                let mut limited = f.take((limit + 1) as u64);
+                if limited.read_to_end(&mut buf).is_err() {
+                    return out;
+                }
+                if buf.len() > limit {
+                    buf.truncate(limit);
+                    out.plain_bytes_truncated = true;
+                }
+            } else {
+                let mut reader = BufReader::new(f);
+                if reader.read_to_end(&mut buf).is_err() {
+                    return out;
+                }
             }
             let content = String::from_utf8_lossy(&buf);
             for (idx, line) in content.lines().enumerate() {
                 if let Some((s, e)) = matcher.find_span(line) {
-                    return ContentSearchOutcome::Matched(
-                        format!("Satır {}", idx + 1),
-                        make_snippet(line, s, e),
-                    );
+                    out.hit = Some((format!("Satır {}", idx + 1), make_snippet(line, s, e)));
+                    return out;
                 }
             }
-            ContentSearchOutcome::NoMatch
+            out
         }
-        "pdf" => {
-            let Ok(doc) = lopdf::Document::load(path) else {
-                return ContentSearchOutcome::NoMatch;
-            };
-            let pages = doc.get_pages();
-            let page_count = pages.len();
-            let mut total_non_ws = 0usize;
-            for pno in pages.keys().copied().take(80) {
-                if let Ok(txt) = doc.extract_text(&[pno]) {
-                    total_non_ws += txt.chars().filter(|c| !c.is_whitespace()).count();
-                    if let Some((s, e)) = matcher.find_span(&txt) {
-                        return ContentSearchOutcome::Matched(
-                            format!("Sayfa {}", pno),
-                            make_snippet(&txt, s, e),
-                        );
+        "msg" | "eml" => {
+            out.content_searched = true;
+            if let Ok(txt) = extract_mail_searchable_text(path, ext_no_dot) {
+                for (idx, line) in txt.lines().enumerate() {
+                    if let Some((s, e)) = matcher.find_span(line) {
+                        let loc = if idx <= 5 {
+                            "E-posta başlığı".to_string()
+                        } else {
+                            format!("Satır {}", idx + 1)
+                        };
+                        out.hit = Some((loc, make_snippet(line, s, e)));
+                        return out;
                     }
                 }
             }
-            if page_count > 0 && total_non_ws < 20 {
-                ContentSearchOutcome::ScannedPdfNoText
-            } else {
-                ContentSearchOutcome::NoMatch
+            out
+        }
+        "pdf" => {
+            out.content_searched = true;
+            let Ok(doc) = lopdf::Document::load(path) else {
+                return out;
+            };
+            let pages = doc.get_pages();
+            let page_count = pages.len();
+            let take_pages = params.max_pages_per_pdf.unwrap_or(page_count);
+            if page_count > take_pages {
+                out.pdf_pages_beyond_limit = page_count - take_pages;
             }
+            let mut total_non_ws = 0usize;
+            for pno in pages.keys().copied().take(take_pages) {
+                out.pdf_pages_searched += 1;
+                if let Ok(txt) = doc.extract_text(&[pno]) {
+                    let non_ws = txt.chars().filter(|c| !c.is_whitespace()).count();
+                    total_non_ws += non_ws;
+                    if non_ws < 10 {
+                        out.pdf_pages_no_text += 1;
+                    }
+                    if out.hit.is_none() {
+                        if let Some((s, e)) = matcher.find_span(&txt) {
+                            out.hit = Some((format!("Sayfa {}", pno), make_snippet(&txt, s, e)));
+                        }
+                    }
+                } else {
+                    out.pdf_pages_no_text += 1;
+                }
+            }
+            if page_count > 0 && total_non_ws < 20 {
+                out.scanned_pdf_no_text = true;
+            }
+            out
         }
         "docx" => {
-            if let Ok(txt) = extract_docx_text(path, 250_000) {
+            out.content_searched = true;
+            if let Ok(txt) = extract_docx_text(path, 2_000_000) {
                 if let Some((s, e)) = matcher.find_span(&txt) {
-                    return ContentSearchOutcome::Matched(
-                        "Word belgesi".to_string(),
-                        make_snippet(&txt, s, e),
-                    );
+                    out.hit = Some(("Word belgesi".to_string(), make_snippet(&txt, s, e)));
                 }
             }
-            ContentSearchOutcome::NoMatch
+            out
         }
         "pptx" => {
-            if let Ok(txt) = extract_pptx_text(path, 250_000) {
+            out.content_searched = true;
+            if let Ok(txt) = extract_pptx_text(path, 2_000_000) {
                 if let Some((s, e)) = matcher.find_span(&txt) {
-                    return ContentSearchOutcome::Matched("Sunum".to_string(), make_snippet(&txt, s, e));
+                    out.hit = Some(("Sunum".to_string(), make_snippet(&txt, s, e)));
                 }
             }
-            ContentSearchOutcome::NoMatch
+            out
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
+            out.content_searched = true;
             let Ok(mut wb) = open_workbook_auto(path) else {
-                return ContentSearchOutcome::NoMatch;
+                return out;
             };
             let sheet_names = wb.sheet_names().to_vec();
-            for sname in sheet_names.into_iter().take(15) {
+            let take_sheets = params.max_sheets.unwrap_or(sheet_names.len());
+            if sheet_names.len() > take_sheets {
+                out.sheets_beyond_limit = sheet_names.len() - take_sheets;
+            }
+            for sname in sheet_names.into_iter().take(take_sheets) {
+                out.sheets_searched += 1;
                 if let Ok(range) = wb.worksheet_range(&sname) {
-                    for (r_idx, row) in range.rows().take(3000).enumerate() {
+                    let total_rows = range.height();
+                    let take_rows = params.max_rows_per_sheet.unwrap_or(total_rows);
+                    if total_rows > take_rows {
+                        out.sheets_row_truncated = true;
+                    }
+                    if out.hit.is_some() {
+                        continue;
+                    }
+                    for (r_idx, row) in range.rows().take(take_rows).enumerate() {
                         let line = row
                             .iter()
                             .filter(|c| !c.is_empty())
-                            .map(|c| c.to_string())
+                            .map(format_calamine_cell)
+                            .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join(" | ");
                         if !line.is_empty() {
                             if let Some((s, e)) = matcher.find_span(&line) {
-                                return ContentSearchOutcome::Matched(
+                                out.hit = Some((
                                     format!("{} · Satır {}", sname, r_idx + 1),
                                     make_snippet(&line, s, e),
-                                );
+                                ));
+                                break;
                             }
                         }
                     }
                 }
             }
-            ContentSearchOutcome::NoMatch
+            out
         }
-        _ => ContentSearchOutcome::NoMatch,
+        other => {
+            out.unsupported_ext = Some(if other.is_empty() {
+                "(uzantısız)".to_string()
+            } else {
+                format!(".{}", other)
+            });
+            out
+        }
     }
 }
 
@@ -381,7 +509,7 @@ where
     F: Fn(usize, usize, &str),
 {
     let t0 = Instant::now();
-    let matcher_opt = Matcher::build(&params.query, params.use_regex, params.case_sensitive)?;
+    let matcher_opt = SearchMatcher::build(&params.query, params.use_regex, params.case_sensitive)?;
     let max_results = params.max_results.unwrap_or(500).clamp(1, 2000);
     let want_name = params.mode == "name" || params.mode == "both" || matcher_opt.is_none();
     let want_content = (params.mode == "content" || params.mode == "both") && matcher_opt.is_some();
@@ -405,15 +533,23 @@ where
     let skipped_cloud = AtomicUsize::new(0);
     let mut skipped_scanned_pdf_count = 0usize;
     let mut scanned_pdf_samples: Vec<String> = Vec::new();
+    let mut coverage = SearchCoverage::default();
     let mut items: Vec<SearchMatchItem> = Vec::new();
     let mut truncated = false;
     let mut cancelled = false;
+    let mut incomplete = false;
     let mut last_emit = Instant::now();
 
-    for root_str in &params.roots {
+    'roots_loop: for root_str in &params.roots {
         if cancel_flag.load(Ordering::Relaxed) {
             cancelled = true;
             break;
+        }
+        if let Some(budget) = params.time_budget_ms {
+            if t0.elapsed().as_millis() as u64 >= budget {
+                incomplete = true;
+                break;
+            }
         }
         if items.len() >= max_results {
             truncated = true;
@@ -447,11 +583,17 @@ where
         for entry_res in walker {
             if cancel_flag.load(Ordering::Relaxed) {
                 cancelled = true;
-                break;
+                break 'roots_loop;
+            }
+            if let Some(budget) = params.time_budget_ms {
+                if t0.elapsed().as_millis() as u64 >= budget {
+                    incomplete = true;
+                    break 'roots_loop;
+                }
             }
             if items.len() >= max_results {
                 truncated = true;
-                break;
+                break 'roots_loop;
             }
             let entry = match entry_res {
                 Ok(e) => e,
@@ -504,11 +646,15 @@ where
             }
 
             let cur_scanned = scanned.fetch_add(1, Ordering::Relaxed) + 1;
+            if !is_dir {
+                coverage.files_seen += 1;
+            }
             if last_emit.elapsed() >= Duration::from_millis(120) {
                 on_progress(cur_scanned, items.len(), &name);
                 last_emit = Instant::now();
             }
 
+            let path_str = path.to_string_lossy().to_string();
             let cloud_only = !is_dir && is_cloud_placeholder_meta(&meta);
             let name_hit = match &matcher_opt {
                 None => true,
@@ -519,22 +665,53 @@ where
             if want_content && !is_dir {
                 if cloud_only {
                     skipped_cloud.fetch_add(1, Ordering::Relaxed);
-                } else if size <= MAX_CONTENT_SEARCH_BYTES {
-                    if let Some(m) = &matcher_opt {
-                        match search_document_content(&path, &ext, m) {
-                            ContentSearchOutcome::Matched(loc, snip) => {
-                                content_hit = Some((loc, snip));
-                            }
-                            ContentSearchOutcome::ScannedPdfNoText => {
-                                skipped_scanned_pdf_count += 1;
-                                if scanned_pdf_samples.len() < 25 {
-                                    scanned_pdf_samples.push(path.to_string_lossy().to_string());
-                                }
-                            }
-                            ContentSearchOutcome::NoMatch => {}
+                    coverage.skipped_cloud += 1;
+                    push_cov_sample(&mut coverage.skipped_cloud_samples, &path_str);
+                } else if params.max_file_bytes.map(|lim| size > lim).unwrap_or(false) {
+                    coverage.skipped_too_large += 1;
+                    push_cov_sample(&mut coverage.skipped_too_large_samples, &path_str);
+                } else if let Some(m) = &matcher_opt {
+                    let cs = search_document_content(&path, &ext, m, &params);
+                    if cs.content_searched {
+                        coverage.files_content_searched += 1;
+                    }
+                    if let Some(uext) = cs.unsupported_ext {
+                        *coverage.skipped_unsupported_type.entry(uext).or_insert(0) += 1;
+                    }
+                    coverage.pdf_pages_searched += cs.pdf_pages_searched;
+                    if cs.pdf_pages_no_text > 0 {
+                        coverage.pdf_pages_no_text += cs.pdf_pages_no_text;
+                        push_cov_sample(&mut coverage.pdf_pages_no_text_samples, &path_str);
+                    }
+                    if cs.pdf_pages_beyond_limit > 0 {
+                        coverage.pdf_pages_beyond_limit += cs.pdf_pages_beyond_limit;
+                        push_cov_sample(&mut coverage.pdf_pages_beyond_limit_samples, &path_str);
+                    }
+                    coverage.sheets_searched += cs.sheets_searched;
+                    if cs.sheets_beyond_limit > 0 {
+                        coverage.sheets_beyond_limit += cs.sheets_beyond_limit;
+                        push_cov_sample(&mut coverage.sheets_beyond_limit_samples, &path_str);
+                    }
+                    if cs.sheets_row_truncated {
+                        coverage.sheets_row_truncated += 1;
+                        push_cov_sample(&mut coverage.sheets_row_truncated_samples, &path_str);
+                    }
+                    if cs.plain_bytes_truncated {
+                        coverage.plain_bytes_truncated += 1;
+                        push_cov_sample(&mut coverage.plain_bytes_truncated_samples, &path_str);
+                    }
+                    if cs.scanned_pdf_no_text {
+                        skipped_scanned_pdf_count += 1;
+                        if scanned_pdf_samples.len() < 25 {
+                            scanned_pdf_samples.push(path_str.clone());
                         }
                     }
+                    content_hit = cs.hit;
                 }
+            } else if want_name && cloud_only {
+                skipped_cloud.fetch_add(1, Ordering::Relaxed);
+                coverage.skipped_cloud += 1;
+                push_cov_sample(&mut coverage.skipped_cloud_samples, &path_str);
             }
 
             let match_kind = match (matcher_opt.is_some(), name_hit, content_hit.is_some()) {
@@ -551,7 +728,7 @@ where
             };
 
             items.push(SearchMatchItem {
-                path: path.to_string_lossy().to_string(),
+                path: path_str,
                 parent: path.parent().map(|pp| pp.to_string_lossy().to_string()).unwrap_or_default(),
                 kind: classify_kind(&ext, is_dir).to_string(),
                 name,
@@ -573,6 +750,41 @@ where
             "{} PDF dosyasında gömülü metin katmanı bulunamadı (taranmış/OCR'sız); içerik araması bu dosyalarda yapılmadı.",
             skipped_scanned_pdf_count
         ));
+    } else if coverage.pdf_pages_no_text > 0 {
+        warnings.push(format!(
+            "{} PDF sayfasında gömülü metin katmanı bulunamadı (taranmış/OCR'sız).",
+            coverage.pdf_pages_no_text
+        ));
+    }
+    if coverage.skipped_too_large > 0 {
+        warnings.push(format!(
+            "{} dosya boyut sınırı (maxFileBytes) nedeniyle içerik aramasına girmedi.",
+            coverage.skipped_too_large
+        ));
+    }
+    if coverage.pdf_pages_beyond_limit > 0 {
+        warnings.push(format!(
+            "{} PDF sayfası maxPagesPerPdf sınırı nedeniyle taranmadı.",
+            coverage.pdf_pages_beyond_limit
+        ));
+    }
+    if coverage.sheets_beyond_limit > 0 || coverage.sheets_row_truncated > 0 {
+        warnings.push(format!(
+            "Excel sınırı uygulandı: {} sekme atlandı, {} dosyada satır sınırı aşıldı.",
+            coverage.sheets_beyond_limit, coverage.sheets_row_truncated
+        ));
+    }
+    if coverage.plain_bytes_truncated > 0 {
+        warnings.push(format!(
+            "{} düz metin dosyası maxPlainReadBytes sınırında kesildi.",
+            coverage.plain_bytes_truncated
+        ));
+    }
+    if incomplete {
+        warnings.push("Zaman bütçesi (timeBudgetMs) dolduğu için tarama kısmi sonuçlarla sonlandırıldı.".to_string());
+    }
+    if params.mode == "name" && params.use_index != Some(false) && !coverage.used_name_index {
+        coverage.index_note = Some("Ad dizini bulunamadı; canlı dosya taraması yapıldı.".to_string());
     }
 
     Ok(SearchResponse {
@@ -586,6 +798,8 @@ where
         elapsed_ms: t0.elapsed().as_millis() as u64,
         truncated,
         cancelled,
+        incomplete,
+        coverage,
     })
 }
 
@@ -610,6 +824,7 @@ struct CachedRootIndex {
     entries: Vec<IndexedEntry>,
 }
 
+#[derive(Debug)]
 pub struct SearchIndexState {
     inner: Arc<Mutex<HashMap<String, CachedRootIndex>>>,
 }
@@ -855,18 +1070,59 @@ pub fn clear_search_index(index_state: State<'_, SearchIndexState>) -> Result<()
     Ok(())
 }
 
+fn norm_path_prefix_match(norm_candidate: &str, norm_root: &str) -> bool {
+    if norm_candidate == norm_root {
+        return true;
+    }
+    #[cfg(windows)]
+    let sep = '\\';
+    #[cfg(not(windows))]
+    let sep = '/';
+    if norm_root.ends_with(sep) {
+        norm_candidate.starts_with(norm_root)
+    } else {
+        norm_candidate.starts_with(&format!("{}{}", norm_root, sep))
+    }
+}
+
+pub fn try_search_name_index(
+    params: &SearchParams,
+    index_state: &SearchIndexState,
+) -> Result<Option<SearchResponse>, String> {
+    search_indexed_entries(params, &index_state.inner)
+}
+
 fn search_indexed_entries(params: &SearchParams, map_arc: &Arc<Mutex<HashMap<String, CachedRootIndex>>>) -> Result<Option<SearchResponse>, String> {
-    if params.mode != "name" || params.roots.is_empty() {
+    if params.use_index == Some(false) || params.mode != "name" || params.roots.is_empty() {
         return Ok(None);
     }
-    let keys: Vec<String> = params.roots.iter().map(|r| normalize_root_key(r)).collect();
+    let req_keys: Vec<String> = params.roots.iter().map(|r| normalize_root_key(r)).collect();
     let guard = map_arc.lock().unwrap();
-    if !keys.iter().all(|k| guard.contains_key(k)) {
+    if guard.is_empty() {
         return Ok(None);
     }
 
+    let mut resolved_pairs: Vec<(String, String)> = Vec::with_capacity(req_keys.len());
+    for rk in &req_keys {
+        if guard.contains_key(rk) {
+            resolved_pairs.push((rk.clone(), rk.clone()));
+            continue;
+        }
+        // Check if requested root is a subfolder of a cached root
+        let parent_match = guard
+            .keys()
+            .filter(|ck| norm_path_prefix_match(rk, ck))
+            .max_by_key(|ck| ck.len())
+            .cloned();
+        if let Some(ck) = parent_match {
+            resolved_pairs.push((ck, rk.clone()));
+        } else {
+            return Ok(None);
+        }
+    }
+
     let t0 = Instant::now();
-    let matcher_opt = Matcher::build(&params.query, params.use_regex, params.case_sensitive)?;
+    let matcher_opt = SearchMatcher::build(&params.query, params.use_regex, params.case_sensitive)?;
     let max_results = params.max_results.unwrap_or(500).clamp(1, 2000);
     let ext_filter: Vec<String> = params
         .extensions
@@ -874,21 +1130,29 @@ fn search_indexed_entries(params: &SearchParams, map_arc: &Arc<Mutex<HashMap<Str
         .map(|e| e.trim().trim_start_matches('.').to_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
-    let cutoff_ms: Option<i64> = params.modified_days.map(|days| {
-        let now_ms = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        now_ms - (days as i64 * 86_400_000)
-    });
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let cutoff_ms: Option<i64> = params.modified_days.map(|days| now_ms - (days as i64 * 86_400_000));
 
     let mut items = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
+    let mut oldest_age_mins = 0i64;
 
-    'outer: for key in keys {
-        if let Some(cached) = guard.get(&key) {
+    'outer: for (cache_key, filter_prefix) in resolved_pairs {
+        if let Some(cached) = guard.get(&cache_key) {
+            let age_mins = ((now_ms - cached.built_at_ms).max(0)) / 60_000;
+            oldest_age_mins = oldest_age_mins.max(age_mins);
+            let is_sub = cache_key != filter_prefix;
             for ent in &cached.entries {
+                if is_sub {
+                    let ent_norm = normalize_for_compare(Path::new(&ent.path));
+                    if !norm_path_prefix_match(&ent_norm, &filter_prefix) {
+                        continue;
+                    }
+                }
                 scanned += 1;
                 if !params.include_hidden && ent.hidden {
                     continue;
@@ -946,6 +1210,14 @@ fn search_indexed_entries(params: &SearchParams, map_arc: &Arc<Mutex<HashMap<Str
         }
     }
 
+    let mut coverage = SearchCoverage::default();
+    coverage.files_seen = scanned;
+    coverage.used_name_index = true;
+    coverage.index_note = Some(format!(
+        "Kayıtlı ad dizini kullanıldı (yaş: {} dk). Güncel disk taraması için useIndex=false geçebilirsiniz.",
+        oldest_age_mins
+    ));
+
     Ok(Some(SearchResponse {
         matched_count: items.len(),
         items,
@@ -957,6 +1229,8 @@ fn search_indexed_entries(params: &SearchParams, map_arc: &Arc<Mutex<HashMap<Str
         elapsed_ms: t0.elapsed().as_millis() as u64,
         truncated,
         cancelled: false,
+        incomplete: false,
+        coverage,
     }))
 }
 

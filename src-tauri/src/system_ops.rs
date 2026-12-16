@@ -508,7 +508,7 @@ pub fn run_self_check() -> SelfCheckReport {
     items.push(SelfCheckItem {
         id: "mcp_server".to_string(),
         label: "AI MCP Server (--mcp)".to_string(),
-        status: if mcp_tools == 12 { "ok" } else { "error" }.to_string(),
+        status: if mcp_tools == 17 { "ok" } else { "error" }.to_string(),
         detail: format!("{} MCP tools ready (stdio JSON-RPC 2.0 · --mcp)", mcp_tools),
     });
 

@@ -305,7 +305,7 @@ function setupMockBackend() {
         return [{ protocol: 'TCP', localAddress: '127.0.0.1', port: 1420, pid: 4321, processName: 'demo-worker.exe' }];
       case 'run_self_check':
         return {
-          version: '1.4.0',
+          version: '1.4.1',
           passed: 8,
           total: 8,
           items: [{ id: 'temp_io', label: 'Temp I/O', status: 'ok', detail: 'OK' }],
@@ -329,7 +329,7 @@ function setupMockBackend() {
             2
           ),
           claudeCliCommand: `claude mcp add file-studio -- "C:\\Program Files\\File Studio\\file-studio.exe" ${mcpArgs.join(' ')}`,
-          toolCount: ro ? 10 : 12,
+          toolCount: ro ? 14 : 17,
           readOnly: ro,
         };
       }
@@ -403,11 +403,11 @@ describe('File Studio UI integration tests', () => {
     fireEvent.click(screen.getByRole('button', { name: /Ayarlar & Sistem/i }));
     fireEvent.click(await screen.findByRole('button', { name: /Tanıyı Çalıştır/i }));
     expect(await screen.findByText(/8 \/ 8 kontrol başarılı/i)).toBeInTheDocument();
-    expect(await screen.findByText(/10 Araç · Stdio JSON-RPC 2\.0/i)).toBeInTheDocument();
+    expect(await screen.findByText(/14 Araç · Stdio JSON-RPC 2\.0/i)).toBeInTheDocument();
     expect(screen.getByText(/"--mcp"/)).toBeInTheDocument();
     const roCheckbox = screen.getByRole('checkbox', { name: /Salt Okunur Mod/i });
     fireEvent.click(roCheckbox);
-    expect(await screen.findByText(/12 Araç · Stdio JSON-RPC 2\.0/i)).toBeInTheDocument();
+    expect(await screen.findByText(/17 Araç · Stdio JSON-RPC 2\.0/i)).toBeInTheDocument();
   });
 
   it('switches to Archive Studio, inspects an encrypted archive and verifies integrity', async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "file-studio"
-version = "1.4.0"
+version = "1.4.1"
 description = "100% Offline Fast File Explorer, QuickLook, Content Search, Disk X-Ray & Safe Cleaner"
 authors = ["Sthonem"]
 edition = "2021"
@@ -22,6 +22,8 @@ rayon = "1.10"
 jwalk = "0.8"
 walkdir = "2.5"
 blake3 = { version = "1.5", default-features = false, features = ["std", "pure"] }
+sha2 = "0.10"
+cfb = "0.14"
 trash = "5"
 zip = { version = ">=2.2, <2.3", default-features = false, features = ["deflate", "aes-crypto", "deflate64"] }
 flate2 = "1"

@@ -5,7 +5,9 @@ use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sevenz_rust::{Password as SevenZPassword, SevenZReader};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -452,4 +454,53 @@ pub fn compute_file_hash(path: String) -> Result<FileHashResult, String> {
         blake3: hasher.finalize().to_hex().to_string(),
         size: meta.len(),
     })
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn compute_file_hash_with_algo(path: &Path, algorithm: &str) -> Result<Value, String> {
+    let algo = algorithm.trim().to_lowercase();
+    let want_blake3 = matches!(algo.as_str(), "" | "blake3" | "both");
+    let want_sha256 = matches!(algo.as_str(), "sha256" | "sha-256" | "both");
+    if !want_blake3 && !want_sha256 {
+        return Err(format!("Desteklenmeyen hash algoritması: '{}'. 'blake3', 'sha256' veya 'both' kullanın.", algorithm));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Hash yalnızca dosyalar için hesaplanabilir.".to_string());
+    }
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut b3 = want_blake3.then(blake3::Hasher::new);
+    let mut s256 = want_sha256.then(Sha256::new);
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if let Some(ref mut h) = b3 {
+            h.update(&buf[..n]);
+        }
+        if let Some(ref mut h) = s256 {
+            h.update(&buf[..n]);
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("path".to_string(), json!(path.to_string_lossy().to_string()));
+    obj.insert("size".to_string(), json!(meta.len()));
+    if let Some(h) = b3 {
+        obj.insert("blake3".to_string(), json!(h.finalize().to_hex().to_string()));
+    }
+    if let Some(h) = s256 {
+        obj.insert("sha256".to_string(), json!(bytes_to_hex(&h.finalize())));
+    }
+    Ok(Value::Object(obj))
 }

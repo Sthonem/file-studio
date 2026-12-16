@@ -4,13 +4,21 @@ use crate::archive_ops::{
 };
 use crate::cleaner::find_duplicates_sync;
 use crate::disk_xray::run_disk_xray;
+use crate::doc_ops::{
+    describe_workbook, extract_mail_attachments, find_in_documents, query_table,
+    read_document_ranged, read_mail_structured, utf8_truncate_with_flag, FindInDocsParams,
+    QueryTableParams, ReadDocParams, WhereClause,
+};
 use crate::explorer::{compare_folders_sync, list_directory};
 use crate::fs_utils::{
-    is_cloud_placeholder, is_protected_system_path, normalize_for_compare,
+    is_cloud_placeholder, is_ignored_system_dir, is_protected_system_path, normalize_for_compare,
 };
-use crate::preview::{compute_file_hash, extract_pdf_text_snippet, inspect_file_preview};
-use crate::search::{run_search, SearchParams};
+use crate::preview::compute_file_hash_with_algo;
+use crate::search::{
+    run_search, try_search_name_index, SearchIndexState, SearchParams,
+};
 use crate::system_ops::find_file_locks;
+use jwalk::WalkDir;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -23,6 +31,7 @@ use std::sync::Arc;
 pub struct McpConfig {
     pub read_only: bool,
     pub allowed_roots: Vec<PathBuf>,
+    pub index_state: Arc<SearchIndexState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +60,6 @@ fn canonical_best_effort(raw: &Path) -> Result<PathBuf, String> {
             .join(raw)
     };
 
-    // Guard against parent traversal (`..`) inside path strings
     for comp in raw.components() {
         if matches!(comp, Component::ParentDir) {
             return Err("Güvensiz '..' içeren yol reddedildi.".to_string());
@@ -99,17 +107,21 @@ fn path_within_root(norm_candidate: &str, norm_root: &str) -> bool {
     }
 }
 
+fn parse_roots_only(roots: Vec<String>) -> Vec<PathBuf> {
+    roots
+        .into_iter()
+        .map(|r| r.trim().trim_matches('"').to_string())
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| canonical_best_effort(Path::new(&r)).ok())
+        .collect()
+}
+
 impl McpConfig {
     pub fn from_roots(read_only: bool, roots: Vec<String>) -> Self {
-        let allowed_roots = roots
-            .into_iter()
-            .map(|r| r.trim().trim_matches('"').to_string())
-            .filter(|r| !r.is_empty())
-            .filter_map(|r| canonical_best_effort(Path::new(&r)).ok())
-            .collect();
         Self {
             read_only,
-            allowed_roots,
+            allowed_roots: parse_roots_only(roots),
+            index_state: Arc::new(SearchIndexState::default()),
         }
     }
 
@@ -153,7 +165,11 @@ impl McpConfig {
             i += 1;
         }
 
-        Self::from_roots(read_only, raw_roots)
+        Self {
+            read_only,
+            allowed_roots: parse_roots_only(raw_roots),
+            index_state: Arc::new(SearchIndexState::load_or_default()),
+        }
     }
 
     pub fn resolve_and_check_path(&self, raw: &str) -> Result<PathBuf, String> {
@@ -192,9 +208,9 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 
 pub fn tool_count(read_only: bool) -> usize {
     if read_only {
-        10
+        14
     } else {
-        12
+        17
     }
 }
 
@@ -202,20 +218,23 @@ pub fn tool_definitions(read_only: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "list_directory",
-            "description": "List files and folders inside a directory with size, type, cloud-only, and protection flags.",
+            "description": "List files and folders inside a directory. Defaults to compact 1-line-per-entry TSV capped at maxChars (4000).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Directory path" },
                     "showHidden": { "type": "boolean", "description": "Include hidden/system entries (default false)" },
-                    "maxEntries": { "type": "integer", "description": "Max entries to return (default 200, max 1000)" }
+                    "maxEntries": { "type": "integer", "description": "Max entries to consider (default 200, max 2000)" },
+                    "compact": { "type": "boolean", "description": "Default true: return compact lines bounded by maxChars" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Optional field filter when compact=false" },
+                    "maxChars": { "type": "integer", "description": "Character cap for output (default 4000, max 100000)" }
                 },
                 "required": ["path"]
             }
         }),
         json!({
             "name": "search_files",
-            "description": "Offline filename and/or document content search with Turkish case-insensitive folding across PDF, DOCX, PPTX, XLSX, EML, and code files. Skips OneDrive online-only stubs and transparently reports scanned (image-only, no text layer) PDFs via skippedScannedPdfCount and warnings.",
+            "description": "Offline filename and/or document content search (PDF, Excel, Word, PowerPoint, Outlook .msg, .eml, CSV, code) with Turkish case-folding, optional parametric limits (unlimited by default), explicit coverage breakdown, and filename-index acceleration for mode='name'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -226,33 +245,133 @@ pub fn tool_definitions(read_only: bool) -> Value {
                     "useRegex": { "type": "boolean" },
                     "caseSensitive": { "type": "boolean" },
                     "modifiedDays": { "type": "integer" },
-                    "maxResults": { "type": "integer", "description": "Default 50, max 300" }
+                    "maxResults": { "type": "integer", "description": "Default 100, max 2000" },
+                    "maxPagesPerPdf": { "type": "integer", "description": "Optional PDF page cap (unlimited if omitted)" },
+                    "maxSheets": { "type": "integer", "description": "Optional Excel sheet cap (unlimited if omitted)" },
+                    "maxRowsPerSheet": { "type": "integer", "description": "Optional Excel row cap per sheet (unlimited if omitted)" },
+                    "maxFileBytes": { "type": "integer", "description": "Optional max file size in bytes (unlimited if omitted)" },
+                    "maxPlainReadBytes": { "type": "integer", "description": "Optional plain-text byte limit (unlimited if omitted)" },
+                    "timeBudgetMs": { "type": "integer", "description": "Optional soft time budget in ms; sets incomplete=true if reached" },
+                    "useIndex": { "type": "boolean", "description": "Use cached filename index when mode='name' (default true)" },
+                    "compact": { "type": "boolean", "description": "Default true: return root-relative compact TSV hits + full coverage" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Optional item fields when compact=false" },
+                    "maxChars": { "type": "integer", "description": "Output char budget (default 4000, max 100000)" }
                 },
                 "required": ["roots", "query"]
             }
         }),
         json!({
             "name": "read_document_text",
-            "description": "Extract compact readable text/tables from PDF, Word, Excel, PowerPoint, EML, XML, JSON, or code files without downloading cloud-only OneDrive stubs or returning base64 blobs.",
+            "description": "Full ranged document reader for PDF (pageRange), Excel (sheetName / allSheets / rowRange / columns with ISO dates), CSV/TSV, Word, PowerPoint, Outlook .msg/.eml, and plain text/code (lineRange).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Document file path" },
-                    "sheetName": { "type": "string", "description": "Optional Excel sheet name" },
-                    "maxChars": { "type": "integer", "description": "Max characters (default 20000, max 100000)" }
+                    "pageRange": { "type": "string", "description": "1-based PDF page range, e.g. '1-3,90'" },
+                    "sheetName": { "type": "string", "description": "Excel worksheet name" },
+                    "allSheets": { "type": "boolean", "description": "Read across all sheets in Excel workbook" },
+                    "rowRange": { "type": "string", "description": "1-based row range for Excel/CSV, e.g. '3390-3410'" },
+                    "columns": { "type": "array", "items": { "type": "string" }, "description": "Optional column letters or header names" },
+                    "lineRange": { "type": "string", "description": "1-based line range for plain text/code files" },
+                    "maxChars": { "type": "integer", "description": "Max characters (default 20000, max 200000)" },
+                    "offsetChars": { "type": "integer", "description": "Character offset for DOCX/PPTX pagination" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "find_in_documents",
+            "description": "Targeted parallel multi-query search returning ALL hits per file with exact page/cell coordinates (s.90, Sheet18!B47, l.45) and full search coverage breakdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Specific file or folder paths" },
+                    "root": { "type": "string", "description": "Root folder path (alternative to paths)" },
+                    "extensions": { "type": "array", "items": { "type": "string" } },
+                    "queries": { "type": "array", "items": { "type": "string" }, "description": "One or more search terms or regexes" },
+                    "useRegex": { "type": "boolean" },
+                    "caseInsensitive": { "type": "boolean", "description": "Default true (with Turkish case-folding)" },
+                    "maxHitsPerFile": { "type": "integer", "description": "Default 5, max 100" },
+                    "maxHits": { "type": "integer", "description": "Default 40, max 500" },
+                    "contextChars": { "type": "integer", "description": "Snippet context length (default 80)" },
+                    "maxPagesPerPdf": { "type": "integer" },
+                    "maxSheets": { "type": "integer" },
+                    "maxRowsPerSheet": { "type": "integer" },
+                    "maxFileBytes": { "type": "integer" },
+                    "maxPlainReadBytes": { "type": "integer" },
+                    "timeBudgetMs": { "type": "integer" },
+                    "maxChars": { "type": "integer", "description": "Output char budget (default 4000, max 100000)" }
+                },
+                "required": ["queries"]
+            }
+        }),
+        json!({
+            "name": "describe_workbook",
+            "description": "Inspect all worksheets of an Excel (.xlsx/.xlsm/.xls/.xlsb/.ods) or CSV/TSV file in one call: dimensions, hidden status, inferred header row, column headers, and first 3 sample rows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workbook or CSV/TSV file path" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "query_table",
+            "description": "Filter Excel/CSV/TSV rows with where clauses (=, !=, contains, >, <, >=, <=, between) and column projection, OR search across ALL sheets via findAnywhere returning Sheet!A2 coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Workbook or CSV/TSV file path" },
+                    "sheet": { "type": "string", "description": "Worksheet name (default: first sheet)" },
+                    "headerRow": { "type": "integer", "description": "1-based header row (auto-inferred if omitted)" },
+                    "where": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "column": { "type": "string" },
+                                "op": { "type": "string", "enum": ["=", "!=", "contains", ">", "<", ">=", "<=", "between"] },
+                                "value": {},
+                                "value2": {}
+                            },
+                            "required": ["column", "op", "value"]
+                        }
+                    },
+                    "columns": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer", "description": "Default 50, max 1000" },
+                    "offset": { "type": "integer", "description": "Default 0" },
+                    "findAnywhere": { "type": "string", "description": "Search every cell across all sheets and return cell coordinates" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "read_mail",
+            "description": "Read an Outlook .msg (OLE2/CFBF) or .eml email offline: sender, recipients, date, subject, body text, and attachment names/sizes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .msg or .eml file" },
+                    "maxChars": { "type": "integer", "description": "Max body chars (default 8000, max 100000)" }
                 },
                 "required": ["path"]
             }
         }),
         json!({
             "name": "compute_file_hash",
-            "description": "Compute fast BLAKE3 cryptographic hash and byte size of a local file.",
+            "description": "Compute BLAKE3 and/or SHA-256 cryptographic hashes for a single file, list of paths, or all files in a root folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path" }
-                },
-                "required": ["path"]
+                    "path": { "type": "string", "description": "Single file path" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Batch file paths" },
+                    "root": { "type": "string", "description": "Directory root for batch hashing" },
+                    "extensions": { "type": "array", "items": { "type": "string" } },
+                    "algorithm": { "type": "string", "enum": ["blake3", "sha256", "both"], "description": "Default: blake3 (or sha256/both)" },
+                    "compact": { "type": "boolean", "description": "Compact TSV output in batch mode (default true)" },
+                    "maxChars": { "type": "integer", "description": "Output char budget in batch mode (default 4000)" }
+                }
             }
         }),
         json!({
@@ -264,7 +383,9 @@ pub fn tool_definitions(read_only: bool) -> Value {
                     "leftDir": { "type": "string" },
                     "rightDir": { "type": "string" },
                     "recursive": { "type": "boolean", "description": "Default true" },
-                    "maxItems": { "type": "integer", "description": "Default 200, max 1000" }
+                    "maxItems": { "type": "integer", "description": "Default 200, max 1000" },
+                    "compact": { "type": "boolean", "description": "Default true: compact TSV items" },
+                    "maxChars": { "type": "integer", "description": "Default 4000" }
                 },
                 "required": ["leftDir", "rightDir"]
             }
@@ -365,6 +486,19 @@ pub fn tool_definitions(read_only: bool) -> Value {
                 "required": ["archivePath"]
             }
         }));
+        tools.push(json!({
+            "name": "extract_mail_attachments",
+            "description": "Extract attachments from an Outlook .msg or .eml file into destDir within allowed roots. Never overwrites existing files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .msg or .eml file" },
+                    "destDir": { "type": "string", "description": "Destination directory" },
+                    "selectedAttachments": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of attachment filenames" }
+                },
+                "required": ["path", "destDir"]
+            }
+        }));
     }
 
     Value::Array(tools)
@@ -394,8 +528,53 @@ fn req_str_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn opt_str_array(args: &Value, key: &str) -> Option<Vec<String>> {
+    let arr = args.get(key)?.as_array()?;
+    let out: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn filter_obj_fields(val: Value, fields: &[String]) -> Value {
+    let Value::Object(map) = val else {
+        return val;
+    };
+    let mut out = serde_json::Map::new();
+    for f in fields {
+        if let Some(v) = map.get(f) {
+            out.insert(f.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn rel_from_any_root(candidate: &str, roots: &[PathBuf]) -> String {
+    let cp = Path::new(candidate);
+    for r in roots {
+        if let Ok(rel) = cp.strip_prefix(r) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    candidate.to_string()
+}
+
 fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, String> {
-    if cfg.read_only && matches!(name, "create_archive" | "extract_archive") {
+    if cfg.read_only
+        && matches!(
+            name,
+            "create_archive" | "extract_archive" | "extract_mail_attachments"
+        )
+    {
         return Err("Salt okunur (--read-only) MCP modunda yazma aracı engellendi.".to_string());
     }
 
@@ -403,17 +582,81 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
         "list_directory" => {
             let raw_path = req_str(args, "path")?;
             let resolved = cfg.resolve_and_check_path(&raw_path)?;
-            let show_hidden = args.get("showHidden").and_then(|v| v.as_bool()).unwrap_or(false);
+            let show_hidden = args
+                .get("showHidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let max_entries = args
                 .get("maxEntries")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(200)
-                .clamp(1, 1000) as usize;
-            let mut listing = list_directory(resolved.to_string_lossy().to_string(), show_hidden)?;
-            let truncated = listing.entries.len() > max_entries;
-            if truncated {
-                listing.entries.truncate(max_entries);
+                .clamp(1, 2000) as usize;
+            let compact = args
+                .get("compact")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(256, 100_000) as usize;
+            let fields = opt_str_array(args, "fields");
+
+            let listing = list_directory(resolved.to_string_lossy().to_string(), show_hidden)?;
+            let total_entries = listing.entries.len();
+            let capped_entries: Vec<_> = listing.entries.into_iter().take(max_entries).collect();
+
+            if compact && fields.is_none() {
+                let budget = max_chars.saturating_sub(280).max(200);
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                for e in &capped_entries {
+                    let typ = if e.is_dir {
+                        "D"
+                    } else if e.cloud_only {
+                        "C"
+                    } else {
+                        "F"
+                    };
+                    let line = format!("{}\t{}\t{}", typ, e.name, e.size);
+                    let lc = line.chars().count() + 1;
+                    if !lines.is_empty() && used + lc > budget {
+                        break;
+                    }
+                    used += lc;
+                    lines.push(line);
+                }
+                let remaining = total_entries.saturating_sub(lines.len());
+                return Ok(json!({
+                    "path": listing.path,
+                    "totalFiles": listing.total_files,
+                    "totalDirs": listing.total_dirs,
+                    "totalSize": listing.total_size,
+                    "cloudCount": listing.cloud_count,
+                    "truncated": remaining > 0,
+                    "remaining": remaining,
+                    "entriesTsv": lines.join("\n"),
+                }));
             }
+
+            let mut out_entries = Vec::new();
+            let budget = max_chars.saturating_sub(320).max(250);
+            let mut used = 2usize;
+            let mut truncated = total_entries > capped_entries.len();
+            for e in capped_entries {
+                let mut val = serde_json::to_value(e).map_err(|er| er.to_string())?;
+                if let Some(ref fl) = fields {
+                    val = filter_obj_fields(val, fl);
+                }
+                let serialized_len = val.to_string().chars().count() + 1;
+                if !out_entries.is_empty() && used + serialized_len > budget {
+                    truncated = true;
+                    break;
+                }
+                used += serialized_len;
+                out_entries.push(val);
+            }
+            let remaining = total_entries.saturating_sub(out_entries.len());
             Ok(json!({
                 "path": listing.path,
                 "parent": listing.parent,
@@ -421,16 +664,19 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
                 "totalDirs": listing.total_dirs,
                 "totalSize": listing.total_size,
                 "cloudCount": listing.cloud_count,
-                "truncated": truncated,
-                "entries": listing.entries,
+                "truncated": truncated || remaining > 0,
+                "remaining": remaining,
+                "entries": out_entries,
             }))
         }
         "search_files" => {
             let raw_roots = req_str_array(args, "roots")?;
             let mut clean_roots = Vec::with_capacity(raw_roots.len());
+            let mut root_paths = Vec::with_capacity(raw_roots.len());
             for r in raw_roots {
                 let res = cfg.resolve_and_check_path(&r)?;
                 clean_roots.push(res.to_string_lossy().to_string());
+                root_paths.push(res);
             }
             let query = req_str(args, "query")?;
             let mode = args
@@ -438,15 +684,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
                 .and_then(|v| v.as_str())
                 .unwrap_or("both")
                 .to_string();
-            let extensions: Vec<String> = args
-                .get("extensions")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let extensions = opt_str_array(args, "extensions").unwrap_or_default();
             let use_regex = args.get("useRegex").and_then(|v| v.as_bool()).unwrap_or(false);
             let case_sensitive = args
                 .get("caseSensitive")
@@ -456,26 +694,133 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
             let max_results = args
                 .get("maxResults")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(50)
-                .clamp(1, 300) as usize;
+                .unwrap_or(100)
+                .clamp(1, 2000) as usize;
+            let max_pages_per_pdf = args
+                .get("maxPagesPerPdf")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.max(1) as usize);
+            let max_sheets = args
+                .get("maxSheets")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.max(1) as usize);
+            let max_rows_per_sheet = args
+                .get("maxRowsPerSheet")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.max(1) as usize);
+            let max_file_bytes = args.get("maxFileBytes").and_then(|v| v.as_u64());
+            let max_plain_read_bytes = args
+                .get("maxPlainReadBytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.max(1) as usize);
+            let time_budget_ms = args.get("timeBudgetMs").and_then(|v| v.as_u64());
+            let use_index = args.get("useIndex").and_then(|v| v.as_bool());
+            let compact = args
+                .get("compact")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(256, 100_000) as usize;
+            let fields = opt_str_array(args, "fields");
 
-            let resp = run_search(
-                SearchParams {
-                    roots: clean_roots,
-                    query,
-                    mode,
-                    use_regex,
-                    case_sensitive,
-                    extensions,
-                    min_size: None,
-                    max_size: None,
-                    modified_days,
-                    include_hidden: false,
-                    max_results: Some(max_results),
-                },
-                Arc::new(AtomicBool::new(false)),
-                |_, _, _| {},
-            )?;
+            let search_params = SearchParams {
+                roots: clean_roots,
+                query,
+                mode,
+                use_regex,
+                case_sensitive,
+                extensions,
+                min_size: None,
+                max_size: None,
+                modified_days,
+                include_hidden: false,
+                max_results: Some(max_results),
+                max_pages_per_pdf,
+                max_sheets,
+                max_rows_per_sheet,
+                max_file_bytes,
+                max_plain_read_bytes,
+                time_budget_ms,
+                use_index,
+            };
+
+            let resp = match try_search_name_index(&search_params, &cfg.index_state)? {
+                Some(fast) => fast,
+                None => run_search(
+                    search_params,
+                    Arc::new(AtomicBool::new(false)),
+                    |_, _, _| {},
+                )?,
+            };
+
+            if compact && fields.is_none() {
+                let cov_json = serde_json::to_value(&resp.coverage).map_err(|e| e.to_string())?;
+                let warn_json = serde_json::to_value(&resp.warnings).map_err(|e| e.to_string())?;
+                let cov_len = cov_json.to_string().chars().count();
+                let warn_len = warn_json.to_string().chars().count();
+                let budget = max_chars.saturating_sub(260 + cov_len + warn_len).max(300);
+
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                let mut hit_trunc = resp.truncated;
+                for it in &resp.items {
+                    let rel = rel_from_any_root(&it.path, &root_paths);
+                    let snip = if it.snippet.is_empty() {
+                        String::new()
+                    } else {
+                        let (s, _) = utf8_truncate_with_flag(&it.snippet, 100);
+                        s
+                    };
+                    let line = format!("{}\t{}\t{}\t{}", it.match_kind, rel, it.match_location, snip);
+                    let lc = line.chars().count() + 1;
+                    if !lines.is_empty() && used + lc > budget {
+                        hit_trunc = true;
+                        break;
+                    }
+                    used += lc;
+                    lines.push(line);
+                }
+                let remaining = resp.matched_count.saturating_sub(lines.len());
+                return Ok(json!({
+                    "matchedCount": resp.matched_count,
+                    "returnedCount": lines.len(),
+                    "remaining": remaining,
+                    "scannedFiles": resp.scanned_files,
+                    "skippedCloudCount": resp.skipped_cloud_count,
+                    "skippedScannedPdfCount": resp.skipped_scanned_pdf_count,
+                    "elapsedMs": resp.elapsed_ms,
+                    "truncated": hit_trunc,
+                    "incomplete": resp.incomplete,
+                    "warnings": resp.warnings,
+                    "coverage": resp.coverage,
+                    "hitsTsv": lines.join("\n"),
+                }));
+            }
+
+            if let Some(ref fl) = fields {
+                let projected: Vec<Value> = resp
+                    .items
+                    .into_iter()
+                    .filter_map(|it| serde_json::to_value(it).ok())
+                    .map(|v| filter_obj_fields(v, fl))
+                    .collect();
+                return Ok(json!({
+                    "matchedCount": resp.matched_count,
+                    "scannedFiles": resp.scanned_files,
+                    "skippedCloudCount": resp.skipped_cloud_count,
+                    "skippedScannedPdfCount": resp.skipped_scanned_pdf_count,
+                    "warnings": resp.warnings,
+                    "elapsedMs": resp.elapsed_ms,
+                    "truncated": resp.truncated,
+                    "incomplete": resp.incomplete,
+                    "coverage": resp.coverage,
+                    "items": projected,
+                }));
+            }
+
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         "read_document_text" => {
@@ -485,84 +830,414 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
                 return Err(format!("Dosya bulunamadı: {}", raw_path));
             }
             if is_cloud_placeholder(&resolved) {
-                return Err("OneDrive yalnızca çevrimiçi bulut taslağı — indirilmeden atlandı.".to_string());
+                return Err(
+                    "OneDrive yalnızca çevrimiçi bulut taslağı — indirilmeden atlandı.".to_string(),
+                );
             }
             let max_chars = args
                 .get("maxChars")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(20_000)
-                .clamp(256, 100_000) as usize;
+                .clamp(256, 200_000) as usize;
+            let offset_chars = args
+                .get("offsetChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let page_range = args
+                .get("pageRange")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let sheet_name = args
                 .get("sheetName")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let ext = resolved
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+            let all_sheets = args
+                .get("allSheets")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let row_range = args
+                .get("rowRange")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let columns = opt_str_array(args, "columns");
+            let line_range = args
+                .get("lineRange")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
 
-            if ext == "pdf" {
-                let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
-                let (page_count, snippet) = extract_pdf_text_snippet(&resolved, 40, max_chars)?;
-                let non_ws = snippet.chars().filter(|c| !c.is_whitespace()).count();
-                let is_scanned = page_count > 0 && non_ws < 20;
-                return Ok(json!({
-                    "path": resolved.to_string_lossy(),
-                    "kind": "pdf",
-                    "size": meta.len(),
-                    "pageCount": page_count,
-                    "isScannedPdf": is_scanned,
-                    "warning": if is_scanned {
-                        Value::String("Bu PDF taranmış görünüyor (gömülü metin katmanı yok); metin okumak için OCR gerekir.".to_string())
+            read_document_ranged(ReadDocParams {
+                path: resolved,
+                page_range,
+                sheet_name,
+                all_sheets,
+                row_range,
+                columns,
+                line_range,
+                max_chars,
+                offset_chars,
+            })
+        }
+        "find_in_documents" => {
+            let queries = req_str_array(args, "queries")?;
+            let paths = match opt_str_array(args, "paths") {
+                Some(raw_list) => {
+                    let mut out = Vec::with_capacity(raw_list.len());
+                    for rp in raw_list {
+                        out.push(cfg.resolve_and_check_path(&rp)?);
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let root = match args.get("root").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Some(rr) => Some(cfg.resolve_and_check_path(rr)?),
+                None => None,
+            };
+            if paths.is_none() && root.is_none() {
+                return Err("'paths' veya 'root' parametrelerinden biri verilmelidir.".to_string());
+            }
+
+            find_in_documents(FindInDocsParams {
+                paths,
+                root,
+                extensions: opt_str_array(args, "extensions").unwrap_or_default(),
+                queries,
+                use_regex: args.get("useRegex").and_then(|v| v.as_bool()).unwrap_or(false),
+                case_insensitive: args
+                    .get("caseInsensitive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                max_hits_per_file: args
+                    .get("maxHitsPerFile")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5)
+                    .clamp(1, 100) as usize,
+                max_hits: args
+                    .get("maxHits")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(40)
+                    .clamp(1, 500) as usize,
+                context_chars: args
+                    .get("contextChars")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(80)
+                    .clamp(20, 400) as usize,
+                max_pages_per_pdf: args
+                    .get("maxPagesPerPdf")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.max(1) as usize),
+                max_sheets: args
+                    .get("maxSheets")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.max(1) as usize),
+                max_rows_per_sheet: args
+                    .get("maxRowsPerSheet")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.max(1) as usize),
+                max_file_bytes: args.get("maxFileBytes").and_then(|v| v.as_u64()),
+                max_plain_read_bytes: args
+                    .get("maxPlainReadBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.max(1) as usize),
+                time_budget_ms: args.get("timeBudgetMs").and_then(|v| v.as_u64()),
+                max_chars: args
+                    .get("maxChars")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4000)
+                    .clamp(512, 100_000) as usize,
+            })
+        }
+        "describe_workbook" => {
+            let resolved = cfg.resolve_and_check_path(&req_str(args, "path")?)?;
+            if is_cloud_placeholder(&resolved) {
+                return Err(
+                    "OneDrive yalnızca çevrimiçi bulut taslağı — okuma atlandı.".to_string(),
+                );
+            }
+            describe_workbook(&resolved)
+        }
+        "query_table" => {
+            let resolved = cfg.resolve_and_check_path(&req_str(args, "path")?)?;
+            if is_cloud_placeholder(&resolved) {
+                return Err(
+                    "OneDrive yalnızca çevrimiçi bulut taslağı — okuma atlandı.".to_string(),
+                );
+            }
+            let where_clauses: Vec<WhereClause> = match args.get("where") {
+                Some(val) if !val.is_null() => {
+                    serde_json::from_value(val.clone()).map_err(|e| format!("Geçersiz 'where' filtresi: {}", e))?
+                }
+                _ => Vec::new(),
+            };
+            query_table(QueryTableParams {
+                path: resolved,
+                sheet: args
+                    .get("sheet")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                header_row: args
+                    .get("headerRow")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.max(1) as usize),
+                where_clauses,
+                columns: opt_str_array(args, "columns"),
+                limit: args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .clamp(1, 1000) as usize,
+                offset: args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                find_anywhere: args
+                    .get("findAnywhere")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+            })
+        }
+        "read_mail" => {
+            let resolved = cfg.resolve_and_check_path(&req_str(args, "path")?)?;
+            if !resolved.is_file() {
+                return Err(format!("Dosya bulunamadı: {}", resolved.display()));
+            }
+            if is_cloud_placeholder(&resolved) {
+                return Err(
+                    "OneDrive yalnızca çevrimiçi bulut taslağı — okuma atlandı.".to_string(),
+                );
+            }
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(8000)
+                .clamp(256, 100_000) as usize;
+            read_mail_structured(&resolved, max_chars)
+        }
+        "extract_mail_attachments" => {
+            let resolved_mail = cfg.resolve_and_check_path(&req_str(args, "path")?)?;
+            let resolved_dest = cfg.resolve_and_check_path(&req_str(args, "destDir")?)?;
+            if is_protected_system_path(&resolved_dest) {
+                return Err(
+                    "Korunan Windows sistem klasörüne ek çıkartılamaz.".to_string(),
+                );
+            }
+            if resolved_dest.is_file() {
+                return Err("Hedef yol bir dosya — klasör olmalı.".to_string());
+            }
+            let sel = opt_str_array(args, "selectedAttachments");
+            extract_mail_attachments(&resolved_mail, &resolved_dest, sel.as_deref())
+        }
+        "compute_file_hash" => {
+            let algorithm = args
+                .get("algorithm")
+                .and_then(|v| v.as_str())
+                .unwrap_or("blake3");
+            let single_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let batch_paths = opt_str_array(args, "paths");
+            let root_str = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+
+            if let Some(sp) = single_path {
+                if batch_paths.is_none() && root_str.is_none() {
+                    let resolved = cfg.resolve_and_check_path(sp)?;
+                    if is_cloud_placeholder(&resolved) {
+                        return Err(
+                            "OneDrive yalnızca çevrimiçi bulut taslağı — hash atlandı."
+                                .to_string(),
+                        );
+                    }
+                    return compute_file_hash_with_algo(&resolved, algorithm);
+                }
+            }
+
+            let mut targets: Vec<PathBuf> = Vec::new();
+            let mut root_base: Option<PathBuf> = None;
+            if let Some(bp) = batch_paths {
+                for raw in bp {
+                    let r = cfg.resolve_and_check_path(&raw)?;
+                    if r.is_file() {
+                        targets.push(r);
+                    }
+                }
+            } else if let Some(rs) = root_str {
+                let root_dir = cfg.resolve_and_check_path(rs)?;
+                if !root_dir.is_dir() {
+                    return Err(format!("Klasör bulunamadı: {}", rs));
+                }
+                let ext_filter: Vec<String> = opt_str_array(args, "extensions")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| e.trim_start_matches('.').to_lowercase())
+                    .collect();
+                let walker = WalkDir::new(&root_dir)
+                    .follow_links(false)
+                    .skip_hidden(false)
+                    .process_read_dir(|_d, _p, _s, children| {
+                        children.retain(|res| match res {
+                            Ok(ent) => {
+                                let nm = ent.file_name.to_string_lossy();
+                                !(ent.file_type.is_dir() && is_ignored_system_dir(&nm))
+                                    && !nm.starts_with('.')
+                            }
+                            Err(_) => false,
+                        });
+                    });
+                for ent in walker.into_iter().flatten() {
+                    if ent.depth > 0 && ent.file_type.is_file() {
+                        let p = ent.path();
+                        if !ext_filter.is_empty() {
+                            let ext = p
+                                .extension()
+                                .map(|e| e.to_string_lossy().to_lowercase())
+                                .unwrap_or_default();
+                            if !ext_filter.contains(&ext) {
+                                continue;
+                            }
+                        }
+                        targets.push(p);
+                    }
+                }
+                root_base = Some(root_dir);
+            } else {
+                return Err("'path', 'paths' veya 'root' parametrelerinden biri verilmelidir.".to_string());
+            }
+
+            let compact = args
+                .get("compact")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(256, 100_000) as usize;
+
+            let mut results = Vec::with_capacity(targets.len());
+            let mut skipped_cloud = 0usize;
+            for p in targets {
+                if is_cloud_placeholder(&p) {
+                    skipped_cloud += 1;
+                    continue;
+                }
+                if let Ok(mut item) = compute_file_hash_with_algo(&p, algorithm) {
+                    if let Some(ref rb) = root_base {
+                        if let Ok(rel) = p.strip_prefix(rb) {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert(
+                                    "path".to_string(),
+                                    json!(rel.to_string_lossy().replace('\\', "/")),
+                                );
+                            }
+                        }
+                    }
+                    results.push(item);
+                }
+            }
+
+            if compact {
+                let budget = max_chars.saturating_sub(220).max(200);
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                for it in &results {
+                    let p = it.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let sz = it.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let h = if let (Some(s), Some(b)) = (
+                        it.get("sha256").and_then(|v| v.as_str()),
+                        it.get("blake3").and_then(|v| v.as_str()),
+                    ) {
+                        format!("sha256:{} blake3:{}", s, b)
+                    } else if let Some(s) = it.get("sha256").and_then(|v| v.as_str()) {
+                        s.to_string()
                     } else {
-                        Value::Null
-                    },
-                    "text": truncate_utf8(&snippet, max_chars),
+                        it.get("blake3")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let line = format!("{}\t{}\t{}", h, sz, p);
+                    let lc = line.chars().count() + 1;
+                    if !lines.is_empty() && used + lc > budget {
+                        break;
+                    }
+                    used += lc;
+                    lines.push(line);
+                }
+                let remaining = results.len().saturating_sub(lines.len());
+                return Ok(json!({
+                    "algorithm": algorithm,
+                    "count": results.len(),
+                    "returnedCount": lines.len(),
+                    "skippedCloud": skipped_cloud,
+                    "truncated": remaining > 0,
+                    "remaining": remaining,
+                    "hashesTsv": lines.join("\n"),
                 }));
             }
 
-            let prev = inspect_file_preview(
-                resolved.to_string_lossy().to_string(),
-                false,
-                sheet_name,
-            )?;
-            let compact_text = prev.text.as_deref().map(|txt| truncate_utf8(txt, max_chars));
             Ok(json!({
-                "path": prev.path,
-                "kind": prev.preview_kind,
-                "size": prev.size,
-                "pageCount": prev.page_count,
-                "sheets": prev.sheets,
-                "activeSheet": prev.active_sheet,
-                "tableRows": prev.table_rows,
-                "text": compact_text,
-                "truncated": prev.truncated,
-                "note": prev.note,
+                "algorithm": algorithm,
+                "count": results.len(),
+                "skippedCloud": skipped_cloud,
+                "items": results,
             }))
-        }
-        "compute_file_hash" => {
-            let raw_path = req_str(args, "path")?;
-            let resolved = cfg.resolve_and_check_path(&raw_path)?;
-            if is_cloud_placeholder(&resolved) {
-                return Err("OneDrive yalnızca çevrimiçi bulut taslağı — hash atlandı.".to_string());
-            }
-            let res = compute_file_hash(resolved.to_string_lossy().to_string())?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "compare_folders" => {
             let left = cfg.resolve_and_check_path(&req_str(args, "leftDir")?)?;
             let right = cfg.resolve_and_check_path(&req_str(args, "rightDir")?)?;
-            let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(true);
+            let recursive = args
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let max_items = args
                 .get("maxItems")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(200)
                 .clamp(1, 1000) as usize;
+            let compact = args
+                .get("compact")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(256, 100_000) as usize;
             let mut diff = compare_folders_sync(&left, &right, recursive)?;
-            let truncated = diff.items.len() > max_items;
-            if truncated {
-                diff.items.truncate(max_items);
+            let total_diff = diff.items.len();
+            let capped: Vec<_> = diff.items.drain(..total_diff.min(max_items)).collect();
+            if compact {
+                let budget = max_chars.saturating_sub(260).max(200);
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                for it in &capped {
+                    let sz = it.left_size.or(it.right_size).unwrap_or(0);
+                    let line = format!("{}\t{}\t{}", it.status, sz, it.rel_path);
+                    let lc = line.chars().count() + 1;
+                    if !lines.is_empty() && used + lc > budget {
+                        break;
+                    }
+                    used += lc;
+                    lines.push(line);
+                }
+                let remaining = total_diff.saturating_sub(lines.len());
+                return Ok(json!({
+                    "leftDir": diff.left_dir,
+                    "rightDir": diff.right_dir,
+                    "leftOnlyCount": diff.left_only_count,
+                    "rightOnlyCount": diff.right_only_count,
+                    "modifiedCount": diff.modified_count,
+                    "sameCount": diff.same_count,
+                    "elapsedMs": diff.elapsed_ms,
+                    "truncated": remaining > 0,
+                    "remaining": remaining,
+                    "itemsTsv": lines.join("\n"),
+                }));
             }
+            let truncated = total_diff > capped.len();
             Ok(json!({
                 "leftDir": diff.left_dir,
                 "rightDir": diff.right_dir,
@@ -572,7 +1247,7 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
                 "sameCount": diff.same_count,
                 "elapsedMs": diff.elapsed_ms,
                 "truncated": truncated,
-                "items": diff.items,
+                "items": capped,
             }))
         }
         "scan_disk_usage" => {
@@ -706,7 +1381,9 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
                 Some(raw_dest) => {
                     let resolved_dest = cfg.resolve_and_check_path(raw_dest)?;
                     if is_protected_system_path(&resolved_dest) {
-                        return Err("Korunan Windows sistem klasörüne çıkarma yapılamaz.".to_string());
+                        return Err(
+                            "Korunan Windows sistem klasörüne çıkarma yapılamaz.".to_string(),
+                        );
                     }
                     if resolved_dest.is_file() {
                         return Err("Hedef yol bir dosya — klasör olmalı.".to_string());
@@ -727,7 +1404,10 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
                     if let Some(parent) = resolved_ap.parent() {
                         let _ = cfg.resolve_and_check_path(&parent.to_string_lossy())?;
                         if is_protected_system_path(parent) {
-                            return Err("Korunan sistem klasörüne otomatik çıkarma engellendi.".to_string());
+                            return Err(
+                                "Korunan sistem klasörüne otomatik çıkarma engellendi."
+                                    .to_string(),
+                            );
                         }
                     }
                     None
@@ -784,10 +1464,12 @@ pub fn handle_mcp_request(line: &str, cfg: &McpConfig) -> Option<Value> {
             let client_ver = params
                 .get("protocolVersion")
                 .and_then(|v| v.as_str())
+                .map(|s| s.trim())
                 .unwrap_or("2024-11-05");
-            let negotiated = match client_ver {
-                "2025-03-26" | "2024-11-05" => client_ver,
-                _ => "2024-11-05",
+            let negotiated = if client_ver.starts_with("202") {
+                client_ver
+            } else {
+                "2024-11-05"
             };
             Some(json!({
                 "jsonrpc": "2.0",
@@ -799,7 +1481,7 @@ pub fn handle_mcp_request(line: &str, cfg: &McpConfig) -> Option<Value> {
                     },
                     "serverInfo": {
                         "name": "file-studio",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": env!("FS_BUILD_ID")
                     }
                 }
             }))
@@ -829,6 +1511,10 @@ pub fn handle_mcp_request(line: &str, cfg: &McpConfig) -> Option<Value> {
                 "list_directory",
                 "search_files",
                 "read_document_text",
+                "find_in_documents",
+                "describe_workbook",
+                "query_table",
+                "read_mail",
                 "compute_file_hash",
                 "compare_folders",
                 "scan_disk_usage",
@@ -838,6 +1524,7 @@ pub fn handle_mcp_request(line: &str, cfg: &McpConfig) -> Option<Value> {
                 "test_archive_integrity",
                 "create_archive",
                 "extract_archive",
+                "extract_mail_attachments",
             ];
             if !valid_names.contains(&tool_name) {
                 return Some(json!({
