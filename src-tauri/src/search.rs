@@ -354,7 +354,7 @@ struct ContentSearchResult {
     plain_bytes_truncated: bool,
 }
 
-fn make_snippet(text: &str, start: usize, end: usize) -> String {
+pub(crate) fn make_snippet(text: &str, start: usize, end: usize) -> String {
     let mut lo = start.saturating_sub(50);
     while lo > 0 && !text.is_char_boundary(lo) {
         lo -= 1;
@@ -547,7 +547,66 @@ fn search_document_content(
                 }
             }
         }
-        "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
+        "xlsx" | "xlsm" => {
+            if let Ok(st) = crate::xlsx_stream::stream_xlsx_search_first(
+                path,
+                matcher,
+                params.max_sheets,
+                params.max_rows_per_sheet,
+            ) {
+                out.content_searched = true;
+                out.sheets_searched = st.sheets_searched;
+                out.sheets_beyond_limit = st.sheets_beyond_limit;
+                out.sheets_row_truncated = st.sheets_row_truncated;
+                out.hit = st.hit;
+                return out;
+            }
+            let _guard = crate::xlsx_stream::CALAMINE_EXCEL_LOCK.lock().ok();
+            let Ok(mut wb) = open_workbook_auto(path) else {
+                out.unreadable_ext = Some(fmt_ext_key(ext_no_dot));
+                return out;
+            };
+            out.content_searched = true;
+            let sheet_names = wb.sheet_names().to_vec();
+            let take_sheets = params.max_sheets.unwrap_or(sheet_names.len());
+            if sheet_names.len() > take_sheets {
+                out.sheets_beyond_limit = sheet_names.len() - take_sheets;
+            }
+            for sname in sheet_names.into_iter().take(take_sheets) {
+                out.sheets_searched += 1;
+                if let Ok(range) = wb.worksheet_range(&sname) {
+                    let total_rows = range.height();
+                    let take_rows = params.max_rows_per_sheet.unwrap_or(total_rows);
+                    if total_rows > take_rows {
+                        out.sheets_row_truncated = true;
+                    }
+                    if out.hit.is_some() {
+                        continue;
+                    }
+                    for (r_idx, row) in range.rows().take(take_rows).enumerate() {
+                        let line = row
+                            .iter()
+                            .filter(|c| !c.is_empty())
+                            .map(format_calamine_cell)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        if !line.is_empty() {
+                            if let Some((s, e)) = matcher.find_span(&line) {
+                                out.hit = Some((
+                                    format!("{} · Satır {}", sname, r_idx + 1),
+                                    make_snippet(&line, s, e),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+        "xls" | "xlsb" | "ods" => {
+            let _guard = crate::xlsx_stream::CALAMINE_EXCEL_LOCK.lock().ok();
             let Ok(mut wb) = open_workbook_auto(path) else {
                 out.unreadable_ext = Some(fmt_ext_key(ext_no_dot));
                 return out;
@@ -977,8 +1036,19 @@ pub struct SearchIndexInfo {
     pub roots: Vec<String>,
 }
 
-fn index_cache_path() -> Option<PathBuf> {
+pub(crate) fn resolve_index_cache_path(custom_dir: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = custom_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("search_index_v1.zip"));
+        }
+    }
     dirs::data_local_dir().map(|d| d.join("FileStudio").join("search_index_v1.zip"))
+}
+
+fn index_cache_path() -> Option<PathBuf> {
+    let env_val = std::env::var("FILE_STUDIO_DATA_DIR").ok();
+    resolve_index_cache_path(env_val.as_deref())
 }
 
 fn save_index_to_disk(map: &HashMap<String, CachedRootIndex>) {

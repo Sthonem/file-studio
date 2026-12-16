@@ -3,7 +3,8 @@
     "targets": ["nsis"],
     "resources": {
       "resources/WebView2Loader.dll": "WebView2Loader.dll",
-      "resources/pdfium.dll": "pdfium.dll"
+      "resources/pdfium.dll": "pdfium.dll",
+      "resources/PDFIUM-LICENSE.txt": "PDFIUM-LICENSE.txt"
     }
   }
 }

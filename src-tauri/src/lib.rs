@@ -9,6 +9,7 @@ pub mod pdf_reader;
 pub mod preview;
 pub mod search;
 pub mod system_ops;
+pub mod xlsx_stream;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1206,7 +1207,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
         let ver = init_resp["result"]["serverInfo"]["version"].as_str().unwrap();
-        assert!(ver.starts_with("1.4.2+"), "Unexpected version: {}", ver);
+        assert!(ver.starts_with("1.4.3+"), "Unexpected version: {}", ver);
 
         // E7: batch sha256 + blake3
         let hash_req = serde_json::json!({
@@ -1358,5 +1359,108 @@ mod tests {
         }));
         assert_eq!(name_idx["matchedCount"], 1);
         assert_eq!(name_idx["coverage"]["usedNameIndex"], true);
+    }
+
+    #[test]
+    fn test_y1_y2_y5_xlsx_stream_sparse_hash_and_data_dir_isolation() {
+        let tmp = TempDir::new("fs_y1_y2_y5");
+
+        // Y1: SHA-256 helper deterministic check
+        let hash_sample = tmp.path.join("sample_hash.bin");
+        fs::write(&hash_sample, b"abc").unwrap();
+        assert_eq!(
+            pdf_reader::sha256_file_hex(&hash_sample).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        // Y5: FILE_STUDIO_DATA_DIR isolates index_cache_path cleanly
+        let custom_cache = search::resolve_index_cache_path(Some(&tmp.path.to_string_lossy())).unwrap();
+        assert_eq!(custom_cache, tmp.path.join("search_index_v1.zip"));
+
+        // Y2: Sparse Excel (.xlsx) with phantom A1:XFD50000 dimension, sharedStrings + rich-text + <rPh> ruby ignore + <f> ignore
+        let sparse_xlsx = tmp.path.join("sparse_phantom.xlsx");
+        {
+            let f = File::create(&sparse_xlsx).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+
+            zw.start_file("[Content_Types].xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#).unwrap();
+
+            zw.start_file("_rels/.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#).unwrap();
+
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#).unwrap();
+
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#).unwrap();
+
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+<si><r><t>SPARSE_EXCEL_</t></r><r><t>NEEDLE_2026</t></r><rPh sb="0" eb="1"><t>SHOULD_BE_IGNORED_RPH</t></rPh></si>
+<si><t>Header Key &amp; Notes</t></si>
+</sst>"#).unwrap();
+
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<dimension ref="A1:XFD50000"/>
+<sheetData>
+<row r="1"><c r="A1" t="s"><v>1</v></c></row>
+<row r="50000"><c r="Z50000" t="s"><v>0</v></c><c r="AA50000" t="str"><f>SKIP_FORMULA_EXPR</f><v>FORMULA_CACHE_VALUE</v></c></row>
+</sheetData>
+</worksheet>"#).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg = mcp_server::McpConfig::from_roots(true, vec![tmp.path.to_string_lossy().to_string()]);
+        let call_tool = |id: u64, name: &str, arguments: serde_json::Value| -> serde_json::Value {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string();
+            let resp = mcp_server::handle_mcp_request(&req, &cfg).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "Tool {} failed: {}", name, resp);
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let s_hit = call_tool(1, "search_files", serde_json::json!({
+            "roots": [tmp.path.to_string_lossy()],
+            "query": "SPARSE_EXCEL_NEEDLE_2026",
+            "mode": "content"
+        }));
+        assert_eq!(s_hit["matchedCount"], 1);
+
+        let fid = call_tool(2, "find_in_documents", serde_json::json!({
+            "root": tmp.path.to_string_lossy(),
+            "queries": ["SPARSE_EXCEL_NEEDLE_2026", "FORMULA_CACHE_VALUE", "SHOULD_BE_IGNORED_RPH", "SKIP_FORMULA_EXPR"]
+        }));
+        assert_eq!(fid["matchedCount"], 2);
+        let tsv = fid["hitsTsv"].as_str().unwrap();
+        assert!(tsv.contains("Sheet1!Z50000"), "Expected Z50000 coord in {}", tsv);
+        assert!(tsv.contains("Sheet1!AA50000"), "Expected AA50000 coord in {}", tsv);
+        assert!(!tsv.contains("SHOULD_BE_IGNORED_RPH"));
+        assert!(!tsv.contains("SKIP_FORMULA_EXPR"));
     }
 }

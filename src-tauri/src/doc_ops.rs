@@ -1865,11 +1865,11 @@ pub struct FindInDocsParams {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DocHit {
-    query: String,
-    path: String,
-    location: String,
-    snippet: String,
+pub(crate) struct DocHit {
+    pub(crate) query: String,
+    pub(crate) path: String,
+    pub(crate) location: String,
+    pub(crate) snippet: String,
 }
 
 fn find_all_spans(matcher: &SearchMatcher, haystack: &str, max_take: usize) -> Vec<(usize, usize)> {
@@ -1927,7 +1927,7 @@ fn find_all_spans(matcher: &SearchMatcher, haystack: &str, max_take: usize) -> V
     out
 }
 
-fn build_context_snippet(text: &str, start: usize, end: usize, ctx_chars: usize) -> String {
+pub(crate) fn build_context_snippet(text: &str, start: usize, end: usize, ctx_chars: usize) -> String {
     let mut lo = start.saturating_sub(ctx_chars / 2);
     while lo > 0 && !text.is_char_boundary(lo) {
         lo -= 1;
@@ -2096,7 +2096,86 @@ fn scan_single_file_multi(
                 }
             }
         }
-        "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
+        "xlsx" | "xlsm" => {
+            if let Ok(st) = crate::xlsx_stream::stream_xlsx_find_multi(
+                path,
+                disp_path,
+                matchers,
+                max_per_file,
+                params.context_chars,
+                params.max_sheets,
+                params.max_rows_per_sheet,
+            ) {
+                res.content_searched = true;
+                res.sheets_searched = st.sheets_searched;
+                res.sheets_beyond_limit = st.sheets_beyond_limit;
+                res.sheets_row_truncated = st.sheets_row_truncated;
+                res.hits = st.hits;
+                return res;
+            }
+            let _guard = crate::xlsx_stream::CALAMINE_EXCEL_LOCK.lock().ok();
+            let Ok(mut wb) = open_workbook_auto(path) else {
+                res.unreadable_ext = Some(format!(".{}", ext));
+                return res;
+            };
+            res.content_searched = true;
+            let sheet_names = wb.sheet_names().to_vec();
+            let take_sheets = params.max_sheets.unwrap_or(sheet_names.len());
+            if sheet_names.len() > take_sheets {
+                res.sheets_beyond_limit += sheet_names.len() - take_sheets;
+            }
+            for sname in sheet_names.into_iter().take(take_sheets) {
+                res.sheets_searched += 1;
+                let Ok(range) = wb.worksheet_range(&sname) else {
+                    continue;
+                };
+                let total_rows = range.height();
+                let take_rows = params.max_rows_per_sheet.unwrap_or(total_rows);
+                if total_rows > take_rows {
+                    res.sheets_row_truncated = true;
+                }
+                if res.hits.len() >= max_per_file {
+                    continue;
+                }
+                for (r0, row) in range.rows().take(take_rows).enumerate() {
+                    if res.hits.len() >= max_per_file {
+                        break;
+                    }
+                    for (c0, cell) in row.iter().enumerate() {
+                        if cell.is_empty() {
+                            continue;
+                        }
+                        let cell_str = format_calamine_cell(cell);
+                        if cell_str.is_empty() {
+                            continue;
+                        }
+                        for (q_str, m) in matchers {
+                            if let Some((s, e)) = m.find_span(&cell_str) {
+                                push_doc_hit(
+                                    &mut res.hits,
+                                    max_per_file,
+                                    disp_path,
+                                    params.context_chars,
+                                    q_str,
+                                    format!("{}!{}{}", sname, col_idx_to_letters(c0), r0 + 1),
+                                    &cell_str,
+                                    s,
+                                    e,
+                                );
+                                if res.hits.len() >= max_per_file {
+                                    break;
+                                }
+                            }
+                        }
+                        if res.hits.len() >= max_per_file {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        "xls" | "xlsb" | "ods" => {
+            let _guard = crate::xlsx_stream::CALAMINE_EXCEL_LOCK.lock().ok();
             let Ok(mut wb) = open_workbook_auto(path) else {
                 res.unreadable_ext = Some(format!(".{}", ext));
                 return res;
@@ -2388,7 +2467,8 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
                 continue;
             }
         }
-        if meta.len() > LARGE_FILE_THRESHOLD {
+        let is_excel_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xls" | "xlsb" | "ods");
+        if is_excel_ext || meta.len() > LARGE_FILE_THRESHOLD {
             large_files.push((p, disp, ext));
         } else {
             normal_files.push((p, disp, ext));

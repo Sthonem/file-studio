@@ -1,0 +1,17 @@
+PDFium Binary License Attribution
+================================
+
+This distribution bundles the PDFium shared library (`pdfium.dll`), built from the
+PDFium open-source project (Chromium / Google Inc.).
+
+PDFium is licensed under the BSD-style license (3-Clause BSD) / Apache License 2.0
+from the Chromium / PDFium Authors.
+
+// Copyright 2014 The PDFium Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file of the PDFium repository:
+// https://pdfium.googlesource.com/pdfium/+/refs/heads/main/LICENSE
+
+Upstream packaging source used for binary extraction:
+- pypdfium2 / pypdfium2-binaries (pinned in CI workflow with SHA-256 verification)
+  https://github.com/pypdfium2-team/pypdfium2

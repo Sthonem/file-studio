@@ -75,14 +75,6 @@ extern "system" fn file_access_get_block(
 }
 
 fn candidate_pdfium_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(env_p) = std::env::var("FILE_STUDIO_PDFIUM_PATH") {
-        let t = env_p.trim();
-        if !t.is_empty() {
-            out.push(PathBuf::from(t));
-        }
-    }
-
     #[cfg(windows)]
     let lib_name = "pdfium.dll";
     #[cfg(target_os = "macos")]
@@ -90,79 +82,147 @@ fn candidate_pdfium_paths() -> Vec<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let lib_name = "libpdfium.so";
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            out.push(dir.join(lib_name));
-            out.push(dir.join("resources").join(lib_name));
-            // Dev / cargo test fallback walking up target/{debug,release}
-            let mut cur: Option<&Path> = Some(dir);
-            for _ in 0..5 {
-                if let Some(p) = cur {
-                    out.push(p.join("resources").join(lib_name));
-                    out.push(
-                        p.join("DocumentStudio-Commercial")
-                            .join(".venv")
-                            .join("Lib")
-                            .join("site-packages")
-                            .join("pypdfium2_raw")
-                            .join(lib_name),
-                    );
-                    out.push(
-                        p.join("DocumentStudio-Commercial")
-                            .join("resources")
-                            .join("engine")
-                            .join("pdf-engine")
-                            .join("_internal")
-                            .join("pypdfium2_raw")
-                            .join(lib_name),
-                    );
-                    cur = p.parent();
+    // In release binaries, NEVER consult cwd, env vars, parent traversal, or third-party folders.
+    #[cfg(all(not(debug_assertions), not(test)))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return vec![dir.join(lib_name)];
+            }
+        }
+        return Vec::new();
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    {
+        let mut out = Vec::new();
+        if let Ok(env_p) = std::env::var("FILE_STUDIO_PDFIUM_PATH") {
+            let t = env_p.trim();
+            if !t.is_empty() {
+                out.push(PathBuf::from(t));
+            }
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                out.push(dir.join(lib_name));
+                out.push(dir.join("resources").join(lib_name));
+                // Dev / cargo test fallback walking up target/{debug,release}
+                let mut cur: Option<&Path> = Some(dir);
+                for _ in 0..5 {
+                    if let Some(p) = cur {
+                        out.push(p.join("resources").join(lib_name));
+                        out.push(
+                            p.join("DocumentStudio-Commercial")
+                                .join(".venv")
+                                .join("Lib")
+                                .join("site-packages")
+                                .join("pypdfium2_raw")
+                                .join(lib_name),
+                        );
+                        out.push(
+                            p.join("DocumentStudio-Commercial")
+                                .join("resources")
+                                .join("engine")
+                                .join("pdf-engine")
+                                .join("_internal")
+                                .join("pypdfium2_raw")
+                                .join(lib_name),
+                        );
+                        cur = p.parent();
+                    }
                 }
             }
         }
-    }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        out.push(cwd.join("resources").join(lib_name));
-        out.push(cwd.join("src-tauri").join("resources").join(lib_name));
-        if let Some(parent) = cwd.parent() {
-            out.push(
-                parent
-                    .join("DocumentStudio-Commercial")
-                    .join(".venv")
-                    .join("Lib")
-                    .join("site-packages")
-                    .join("pypdfium2_raw")
-                    .join(lib_name),
-            );
+        if let Ok(cwd) = std::env::current_dir() {
+            out.push(cwd.join("resources").join(lib_name));
+            out.push(cwd.join("src-tauri").join("resources").join(lib_name));
+            if let Some(parent) = cwd.parent() {
+                out.push(
+                    parent
+                        .join("DocumentStudio-Commercial")
+                        .join(".venv")
+                        .join("Lib")
+                        .join("site-packages")
+                        .join("pypdfium2_raw")
+                        .join(lib_name),
+                );
+            }
+        }
+
+        let ds = crate::explorer::detect_document_studio(None);
+        if ds.installed && !ds.exe_path.is_empty() {
+            if let Some(ds_dir) = Path::new(&ds.exe_path).parent() {
+                out.push(
+                    ds_dir
+                        .join("resources")
+                        .join("engine")
+                        .join("pdf-engine")
+                        .join("_internal")
+                        .join("pypdfium2_raw")
+                        .join(lib_name),
+                );
+            }
+        }
+
+        out
+    }
+}
+
+pub fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut f = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{:02x}", b);
+    }
+    Some(out)
+}
+
+fn verify_pdfium_hash(path: &Path) -> bool {
+    let Some(actual) = sha256_file_hex(path) else {
+        return false;
+    };
+    #[cfg(all(not(debug_assertions), not(test)))]
+    {
+        if let Some(expected) = option_env!("FS_PDFIUM_SHA256") {
+            let exp = expected.trim().to_ascii_lowercase();
+            if !exp.is_empty() {
+                return actual.eq_ignore_ascii_case(&exp);
+            }
         }
     }
-
-    let ds = crate::explorer::detect_document_studio(None);
-    if ds.installed && !ds.exe_path.is_empty() {
-        if let Some(ds_dir) = Path::new(&ds.exe_path).parent() {
-            out.push(
-                ds_dir
-                    .join("resources")
-                    .join("engine")
-                    .join("pdf-engine")
-                    .join("_internal")
-                    .join("pypdfium2_raw")
-                    .join(lib_name),
-            );
-        }
-    }
-
-    out
+    let _ = actual;
+    true
 }
 
 #[cfg(windows)]
 fn try_load_pdfium_from_path(path: &Path) -> Option<PdfiumApi> {
     use std::os::windows::ffi::OsStrExt;
 
+    if !path.is_absolute() || !path.is_file() || !verify_pdfium_hash(path) {
+        return None;
+    }
+
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: *mut c_void, dw_flags: u32) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     }
 
@@ -172,7 +232,11 @@ fn try_load_pdfium_from_path(path: &Path) -> Option<PdfiumApi> {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        let hmod = LoadLibraryW(wide.as_ptr());
+        let hmod = LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if hmod.is_null() {
             return None;
         }
@@ -223,6 +287,10 @@ fn try_load_pdfium_from_path(path: &Path) -> Option<PdfiumApi> {
 #[cfg(not(windows))]
 fn try_load_pdfium_from_path(path: &Path) -> Option<PdfiumApi> {
     use std::ffi::CString;
+
+    if !path.is_absolute() || !path.is_file() || !verify_pdfium_hash(path) {
+        return None;
+    }
 
     extern "C" {
         fn dlopen(filename: *const i8, flag: c_int) -> *mut c_void;
