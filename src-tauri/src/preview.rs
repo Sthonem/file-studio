@@ -139,7 +139,11 @@ fn parse_xml_text_nodes(xml_bytes: &[u8], para_tag: &str, max_chars: usize) -> S
         buf.clear();
     }
     if out.len() > max_chars {
-        out.truncate(max_chars);
+        let mut cut = max_chars;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
     }
     out
 }
@@ -165,7 +169,11 @@ pub fn extract_pdf_text_snippet(path: &Path, max_pages: usize, max_chars: usize)
         }
     }
     if out.len() > max_chars {
-        out.truncate(max_chars);
+        let mut cut = max_chars;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
     }
     Ok((total_pages, out))
 }

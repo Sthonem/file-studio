@@ -62,6 +62,9 @@ pub struct SearchResponse {
     pub scanned_files: usize,
     pub matched_count: usize,
     pub skipped_cloud_count: usize,
+    pub skipped_scanned_pdf_count: usize,
+    pub scanned_pdf_samples: Vec<String>,
+    pub warnings: Vec<String>,
     pub elapsed_ms: u64,
     pub truncated: bool,
     pub cancelled: bool,
@@ -74,6 +77,122 @@ struct ProgressEvent {
     scanned: usize,
     matched: usize,
     detail: String,
+}
+
+pub fn fold_tr_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{0307}' => {}
+            'İ' | 'I' | 'ı' | 'i' => out.push('i'),
+            'Ş' | 'ş' => out.push('ş'),
+            'Ğ' | 'ğ' => out.push('ğ'),
+            'Ü' | 'ü' => out.push('ü'),
+            'Ö' | 'ö' => out.push('ö'),
+            'Ç' | 'ç' => out.push('ç'),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fold_tr_with_byte_map(s: &str) -> (String, Vec<usize>) {
+    let mut folded = String::with_capacity(s.len());
+    let mut byte_map = Vec::with_capacity(s.len() + 1);
+    for (orig_start, ch) in s.char_indices() {
+        match ch {
+            '\u{0307}' => {}
+            'İ' | 'I' | 'ı' | 'i' => {
+                folded.push('i');
+                byte_map.push(orig_start);
+            }
+            'Ş' | 'ş' => {
+                let b0 = folded.len();
+                folded.push('ş');
+                for _ in b0..folded.len() {
+                    byte_map.push(orig_start);
+                }
+            }
+            'Ğ' | 'ğ' => {
+                let b0 = folded.len();
+                folded.push('ğ');
+                for _ in b0..folded.len() {
+                    byte_map.push(orig_start);
+                }
+            }
+            'Ü' | 'ü' => {
+                let b0 = folded.len();
+                folded.push('ü');
+                for _ in b0..folded.len() {
+                    byte_map.push(orig_start);
+                }
+            }
+            'Ö' | 'ö' => {
+                let b0 = folded.len();
+                folded.push('ö');
+                for _ in b0..folded.len() {
+                    byte_map.push(orig_start);
+                }
+            }
+            'Ç' | 'ç' => {
+                let b0 = folded.len();
+                folded.push('ç');
+                for _ in b0..folded.len() {
+                    byte_map.push(orig_start);
+                }
+            }
+            other => {
+                for lc in other.to_lowercase() {
+                    let b0 = folded.len();
+                    folded.push(lc);
+                    for _ in b0..folded.len() {
+                        byte_map.push(orig_start);
+                    }
+                }
+            }
+        }
+    }
+    byte_map.push(s.len());
+    (folded, byte_map)
+}
+
+fn normalize_tr_regex(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len() * 2);
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            out.push('\\');
+            if let Some(next_ch) = chars.next() {
+                out.push(next_ch);
+            }
+            continue;
+        }
+        if ch == '[' && !in_class {
+            in_class = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == ']' && in_class {
+            in_class = false;
+            out.push(ch);
+            continue;
+        }
+        if !in_class {
+            match ch {
+                '\u{0307}' => {}
+                'İ' | 'I' | 'ı' | 'i' => out.push_str("[İiIı]"),
+                _ => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 enum Matcher {
@@ -91,14 +210,14 @@ impl Matcher {
             let pat = if case_sensitive {
                 q.to_string()
             } else {
-                format!("(?i){}", q)
+                format!("(?i){}", normalize_tr_regex(q))
             };
             let re = Regex::new(&pat).map_err(|e| format!("Geçersiz Regex: {}", e))?;
             Ok(Some(Matcher::Regex(re)))
         } else {
             Ok(Some(Matcher::Literal {
                 raw: q.to_string(),
-                lower: q.to_lowercase(),
+                lower: fold_tr_case(q),
                 case_sensitive,
             }))
         }
@@ -115,16 +234,28 @@ impl Matcher {
                 if *case_sensitive {
                     haystack.find(raw.as_str()).map(|s| (s, s + raw.len()))
                 } else {
-                    let h_low = haystack.to_lowercase();
-                    h_low.find(lower.as_str()).map(|s| {
-                        // Safe char-boundary clamped slice indices for snippet extraction
-                        let end_approx = (s + lower.len()).min(haystack.len());
-                        (s.min(haystack.len()), end_approx)
+                    let (folded, byte_map) = fold_tr_with_byte_map(haystack);
+                    folded.find(lower.as_str()).map(|s| {
+                        let mut orig_start = byte_map[s];
+                        while orig_start < haystack.len() && !haystack.is_char_boundary(orig_start) {
+                            orig_start -= 1;
+                        }
+                        let mut orig_end = byte_map[(s + lower.len()).min(folded.len())];
+                        while orig_end < haystack.len() && !haystack.is_char_boundary(orig_end) {
+                            orig_end += 1;
+                        }
+                        (orig_start, orig_end)
                     })
                 }
             }
         }
     }
+}
+
+enum ContentSearchOutcome {
+    Matched(String, String),
+    NoMatch,
+    ScannedPdfNoText,
 }
 
 fn make_snippet(text: &str, start: usize, end: usize) -> String {
@@ -143,51 +274,77 @@ fn make_snippet(text: &str, start: usize, end: usize) -> String {
     format!("{}{}{}", prefix, trimmed, suffix)
 }
 
-fn search_document_content(path: &Path, ext_no_dot: &str, matcher: &Matcher) -> Option<(String, String)> {
+fn search_document_content(path: &Path, ext_no_dot: &str, matcher: &Matcher) -> ContentSearchOutcome {
     match ext_no_dot {
         "txt" | "md" | "json" | "csv" | "tsv" | "xml" | "html" | "htm" | "log" | "eml" | "yml"
         | "yaml" | "toml" | "ini" | "cfg" | "py" | "ts" | "tsx" | "js" | "jsx" | "rs" | "css"
         | "sql" | "sh" | "ps1" => {
-            let f = File::open(path).ok()?;
+            let Ok(f) = File::open(path) else {
+                return ContentSearchOutcome::NoMatch;
+            };
             let mut limited = f.take(MAX_PLAIN_READ_BYTES as u64);
             let mut buf = Vec::new();
-            limited.read_to_end(&mut buf).ok()?;
+            if limited.read_to_end(&mut buf).is_err() {
+                return ContentSearchOutcome::NoMatch;
+            }
             let content = String::from_utf8_lossy(&buf);
             for (idx, line) in content.lines().enumerate() {
                 if let Some((s, e)) = matcher.find_span(line) {
-                    return Some((format!("Satır {}", idx + 1), make_snippet(line, s, e)));
+                    return ContentSearchOutcome::Matched(
+                        format!("Satır {}", idx + 1),
+                        make_snippet(line, s, e),
+                    );
                 }
             }
-            None
+            ContentSearchOutcome::NoMatch
         }
         "pdf" => {
-            let doc = lopdf::Document::load(path).ok()?;
+            let Ok(doc) = lopdf::Document::load(path) else {
+                return ContentSearchOutcome::NoMatch;
+            };
             let pages = doc.get_pages();
+            let page_count = pages.len();
+            let mut total_non_ws = 0usize;
             for pno in pages.keys().copied().take(80) {
                 if let Ok(txt) = doc.extract_text(&[pno]) {
+                    total_non_ws += txt.chars().filter(|c| !c.is_whitespace()).count();
                     if let Some((s, e)) = matcher.find_span(&txt) {
-                        return Some((format!("Sayfa {}", pno), make_snippet(&txt, s, e)));
+                        return ContentSearchOutcome::Matched(
+                            format!("Sayfa {}", pno),
+                            make_snippet(&txt, s, e),
+                        );
                     }
                 }
             }
-            None
+            if page_count > 0 && total_non_ws < 20 {
+                ContentSearchOutcome::ScannedPdfNoText
+            } else {
+                ContentSearchOutcome::NoMatch
+            }
         }
         "docx" => {
-            let txt = extract_docx_text(path, 250_000).ok()?;
-            if let Some((s, e)) = matcher.find_span(&txt) {
-                return Some(("Word belgesi".to_string(), make_snippet(&txt, s, e)));
+            if let Ok(txt) = extract_docx_text(path, 250_000) {
+                if let Some((s, e)) = matcher.find_span(&txt) {
+                    return ContentSearchOutcome::Matched(
+                        "Word belgesi".to_string(),
+                        make_snippet(&txt, s, e),
+                    );
+                }
             }
-            None
+            ContentSearchOutcome::NoMatch
         }
         "pptx" => {
-            let txt = extract_pptx_text(path, 250_000).ok()?;
-            if let Some((s, e)) = matcher.find_span(&txt) {
-                return Some(("Sunum".to_string(), make_snippet(&txt, s, e)));
+            if let Ok(txt) = extract_pptx_text(path, 250_000) {
+                if let Some((s, e)) = matcher.find_span(&txt) {
+                    return ContentSearchOutcome::Matched("Sunum".to_string(), make_snippet(&txt, s, e));
+                }
             }
-            None
+            ContentSearchOutcome::NoMatch
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
-            let mut wb = open_workbook_auto(path).ok()?;
+            let Ok(mut wb) = open_workbook_auto(path) else {
+                return ContentSearchOutcome::NoMatch;
+            };
             let sheet_names = wb.sheet_names().to_vec();
             for sname in sheet_names.into_iter().take(15) {
                 if let Ok(range) = wb.worksheet_range(&sname) {
@@ -200,18 +357,18 @@ fn search_document_content(path: &Path, ext_no_dot: &str, matcher: &Matcher) -> 
                             .join(" | ");
                         if !line.is_empty() {
                             if let Some((s, e)) = matcher.find_span(&line) {
-                                return Some((
+                                return ContentSearchOutcome::Matched(
                                     format!("{} · Satır {}", sname, r_idx + 1),
                                     make_snippet(&line, s, e),
-                                ));
+                                );
                             }
                         }
                     }
                 }
             }
-            None
+            ContentSearchOutcome::NoMatch
         }
-        _ => None,
+        _ => ContentSearchOutcome::NoMatch,
     }
 }
 
@@ -246,6 +403,8 @@ where
 
     let scanned = AtomicUsize::new(0);
     let skipped_cloud = AtomicUsize::new(0);
+    let mut skipped_scanned_pdf_count = 0usize;
+    let mut scanned_pdf_samples: Vec<String> = Vec::new();
     let mut items: Vec<SearchMatchItem> = Vec::new();
     let mut truncated = false;
     let mut cancelled = false;
@@ -362,7 +521,18 @@ where
                     skipped_cloud.fetch_add(1, Ordering::Relaxed);
                 } else if size <= MAX_CONTENT_SEARCH_BYTES {
                     if let Some(m) = &matcher_opt {
-                        content_hit = search_document_content(&path, &ext, m);
+                        match search_document_content(&path, &ext, m) {
+                            ContentSearchOutcome::Matched(loc, snip) => {
+                                content_hit = Some((loc, snip));
+                            }
+                            ContentSearchOutcome::ScannedPdfNoText => {
+                                skipped_scanned_pdf_count += 1;
+                                if scanned_pdf_samples.len() < 25 {
+                                    scanned_pdf_samples.push(path.to_string_lossy().to_string());
+                                }
+                            }
+                            ContentSearchOutcome::NoMatch => {}
+                        }
                     }
                 }
             }
@@ -397,11 +567,22 @@ where
         }
     }
 
+    let mut warnings = Vec::new();
+    if skipped_scanned_pdf_count > 0 {
+        warnings.push(format!(
+            "{} PDF dosyasında gömülü metin katmanı bulunamadı (taranmış/OCR'sız); içerik araması bu dosyalarda yapılmadı.",
+            skipped_scanned_pdf_count
+        ));
+    }
+
     Ok(SearchResponse {
         matched_count: items.len(),
         items,
         scanned_files: scanned.load(Ordering::Relaxed),
         skipped_cloud_count: skipped_cloud.load(Ordering::Relaxed),
+        skipped_scanned_pdf_count,
+        scanned_pdf_samples,
+        warnings,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         truncated,
         cancelled,
@@ -770,6 +951,9 @@ fn search_indexed_entries(params: &SearchParams, map_arc: &Arc<Mutex<HashMap<Str
         items,
         scanned_files: scanned,
         skipped_cloud_count: 0,
+        skipped_scanned_pdf_count: 0,
+        scanned_pdf_samples: Vec::new(),
+        warnings: Vec::new(),
         elapsed_ms: t0.elapsed().as_millis() as u64,
         truncated,
         cancelled: false,

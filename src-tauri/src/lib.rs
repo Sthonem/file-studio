@@ -771,4 +771,97 @@ mod tests {
         assert!(!rw.read_only);
         assert_eq!(rw.tool_count, 12);
     }
+
+    #[test]
+    fn test_turkish_case_folding_and_scanned_pdf_warning() {
+        let tmp = TempDir::new("fs_tr_scanned_test");
+        let txt_path = tmp.path.join("İSTANBUL_FATURASI.txt");
+        fs::write(&txt_path, "İRSALİYE ÖDEME IĞDIR ÇEKİ ŞİRKETİ").unwrap();
+
+        let mut pdf_doc = lopdf::Document::with_version("1.5");
+        let pages_id = pdf_doc.new_object_id();
+        let content_id = pdf_doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), Vec::new()));
+        let mut page_dict = lopdf::Dictionary::new();
+        page_dict.set("Type", lopdf::Object::Name(b"Page".to_vec()));
+        page_dict.set("Parent", lopdf::Object::Reference(pages_id));
+        page_dict.set("Contents", lopdf::Object::Reference(content_id));
+        let page_id = pdf_doc.add_object(page_dict);
+
+        let mut pages_dict = lopdf::Dictionary::new();
+        pages_dict.set("Type", lopdf::Object::Name(b"Pages".to_vec()));
+        pages_dict.set("Kids", lopdf::Object::Array(vec![page_id.into()]));
+        pages_dict.set("Count", lopdf::Object::Integer(1));
+        pdf_doc.objects.insert(pages_id, lopdf::Object::Dictionary(pages_dict));
+
+        let mut catalog_dict = lopdf::Dictionary::new();
+        catalog_dict.set("Type", lopdf::Object::Name(b"Catalog".to_vec()));
+        catalog_dict.set("Pages", lopdf::Object::Reference(pages_id));
+        let catalog_id = pdf_doc.add_object(catalog_dict);
+        pdf_doc.trailer.set("Root", catalog_id);
+        let pdf_path = tmp.path.join("taranmis_fatura.pdf");
+        pdf_doc.save(&pdf_path).unwrap();
+
+        let make_params = |query: &str, mode: &str| search::SearchParams {
+            roots: vec![tmp.path.to_string_lossy().to_string()],
+            query: query.to_string(),
+            mode: mode.to_string(),
+            use_regex: false,
+            case_sensitive: false,
+            extensions: Vec::new(),
+            min_size: None,
+            max_size: None,
+            modified_days: None,
+            include_hidden: false,
+            max_results: Some(50),
+        };
+
+        let name_res = search::run_search(
+            make_params("istanbul", "name"),
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(name_res.matched_count, 1);
+
+        for q in ["İRSALİYE", "irsaliye", "ığdır", "IĞDIR", "ödeme"] {
+            let content_res = search::run_search(
+                make_params(q, "content"),
+                Arc::new(AtomicBool::new(false)),
+                |_, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(content_res.matched_count, 1, "Failed query: {}", q);
+            assert!(!content_res.items[0].snippet.is_empty());
+        }
+
+        let scan_res = search::run_search(
+            make_params("fatura", "content"),
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(scan_res.skipped_scanned_pdf_count, 1);
+        assert!(scan_res
+            .scanned_pdf_samples
+            .iter()
+            .any(|p| p.ends_with("taranmis_fatura.pdf")));
+        assert!(!scan_res.warnings.is_empty());
+
+        let cfg_ro = mcp_server::McpConfig::from_roots(true, vec![tmp.path.to_string_lossy().to_string()]);
+        let read_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "read_document_text",
+                "arguments": { "path": pdf_path.to_string_lossy() }
+            }
+        })
+        .to_string();
+        let read_resp = mcp_server::handle_mcp_request(&read_req, &cfg_ro).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(read_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["isScannedPdf"], true);
+        assert!(inner["warning"].is_string());
+    }
 }

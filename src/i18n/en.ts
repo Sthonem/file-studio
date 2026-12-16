@@ -152,6 +152,7 @@ export const en: TranslationDict = {
     statsScanned: '{count} items scanned',
     statsMatched: '{count} matches',
     statsCloudSkipped: '{count} OneDrive cloud files skipped without downloading',
+    statsScannedPdfSkipped: '{count} scanned PDFs (no text layer) skipped in content search — OCR required',
     locationCol: 'Location / Snippet',
     buildIndexBtn: 'Build Fast Index',
     clearIndexBtn: 'Clear Index',

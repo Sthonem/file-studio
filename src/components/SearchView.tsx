@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CloudOff, Eye, FolderOpen, FolderPlus, Search, Send, X, Zap } from 'lucide-react';
+import { AlertTriangle, CloudOff, Eye, FolderOpen, FolderPlus, Search, Send, X, Zap } from 'lucide-react';
 import { tauriApi } from '../api/tauri';
 import { useApp } from '../context/AppContext';
 import type { SearchIndexInfo, SearchResponse, TaskProgressPayload } from '../types';
@@ -265,6 +265,15 @@ export const SearchView: React.FC = () => {
               <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-semibold">
                 <CloudOff className="w-3.5 h-3.5" />
                 {t.search.statsCloudSkipped.replace('{count}', String(result.skippedCloudCount))}
+              </span>
+            )}
+            {(result.skippedScannedPdfCount || 0) > 0 && (
+              <span
+                title={(result.scannedPdfSamples || []).join('\n')}
+                className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                {t.search.statsScannedPdfSkipped.replace('{count}', String(result.skippedScannedPdfCount))}
               </span>
             )}
           </div>

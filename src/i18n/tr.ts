@@ -150,6 +150,7 @@ export const tr = {
     statsScanned: '{count} öğe tarandı',
     statsMatched: '{count} eşleşme',
     statsCloudSkipped: '{count} OneDrive bulut dosyası indirilmeden atlandı',
+    statsScannedPdfSkipped: '{count} taranmış PDF (metin katmanı yok) içerik aramasında atlandı — OCR gerekir',
     locationCol: 'Konum / Alıntı',
     buildIndexBtn: 'Hızlı İndeks Oluştur',
     clearIndexBtn: 'İndeksi Temizle',

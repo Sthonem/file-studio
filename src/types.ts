@@ -213,6 +213,9 @@ export interface SearchResponse {
   scannedFiles: number;
   matchedCount: number;
   skippedCloudCount: number;
+  skippedScannedPdfCount?: number;
+  scannedPdfSamples?: string[];
+  warnings?: string[];
   elapsedMs: number;
   truncated: boolean;
   cancelled: boolean;

@@ -215,7 +215,7 @@ pub fn tool_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "search_files",
-            "description": "Offline filename and/or document content search across PDF, DOCX, PPTX, XLSX, EML, and code files (skips OneDrive online-only stubs).",
+            "description": "Offline filename and/or document content search with Turkish case-insensitive folding across PDF, DOCX, PPTX, XLSX, EML, and code files. Skips OneDrive online-only stubs and transparently reports scanned (image-only, no text layer) PDFs via skippedScannedPdfCount and warnings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -504,11 +504,19 @@ fn dispatch_tool(name: &str, args: &Value, cfg: &McpConfig) -> Result<Value, Str
             if ext == "pdf" {
                 let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
                 let (page_count, snippet) = extract_pdf_text_snippet(&resolved, 40, max_chars)?;
+                let non_ws = snippet.chars().filter(|c| !c.is_whitespace()).count();
+                let is_scanned = page_count > 0 && non_ws < 20;
                 return Ok(json!({
                     "path": resolved.to_string_lossy(),
                     "kind": "pdf",
                     "size": meta.len(),
                     "pageCount": page_count,
+                    "isScannedPdf": is_scanned,
+                    "warning": if is_scanned {
+                        Value::String("Bu PDF taranmış görünüyor (gömülü metin katmanı yok); metin okumak için OCR gerekir.".to_string())
+                    } else {
+                        Value::Null
+                    },
                     "text": truncate_utf8(&snippet, max_chars),
                 }));
             }
