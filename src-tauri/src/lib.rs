@@ -1275,10 +1275,17 @@ mod tests {
 
     #[test]
     fn test_k1_k2_k4_k5_pdfium_unreadable_cli_index_and_compact_coverage() {
+        #[cfg(target_os = "windows")]
         assert_eq!(
             pdf_reader::pdf_backend_name(),
             "pdfium",
-            "Expected PDFium native backend in test environment"
+            "Expected PDFium native backend on Windows"
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            matches!(pdf_reader::pdf_backend_name(), "pdfium" | "lopdf"),
+            "Unexpected PDF backend: {}",
+            pdf_reader::pdf_backend_name()
         );
 
         let tmp = TempDir::new("fs_k1_k2_k4_k5");
@@ -1316,7 +1323,10 @@ mod tests {
         let cov = srch["coverage"].as_object().unwrap();
         assert_eq!(cov["filesContentSearched"], 1);
         assert_eq!(cov["filesUnreadable"], 4);
+        #[cfg(target_os = "windows")]
         assert_eq!(cov["pdfEngine"], "pdfium");
+        #[cfg(not(target_os = "windows"))]
+        assert!(matches!(cov["pdfEngine"].as_str(), Some("pdfium" | "lopdf")));
         assert!(!cov.contains_key("pdfPagesBeyondLimit"));
         assert!(!cov.contains_key("skippedCloudCount"));
         let samples = cov["filesUnreadableSamples"].as_array().unwrap();
@@ -1588,13 +1598,13 @@ mod tests {
         for i in 1..=36 {
             fs::write(
                 w1_dir.join(format!("f{:02}.txt", i)),
-                format!("{} KULESIK2026 {}", pad_before, pad_after),
+                format!("{} FREQ_TOKEN_2026 {}", pad_before, pad_after),
             )
             .unwrap();
         }
         fs::write(
             w1_dir.join("z_last.txt"),
-            format!("{} KULESEYREK7731 {}", pad_before, pad_after),
+            format!("{} RARE_TOKEN_7731 {}", pad_before, pad_after),
         )
         .unwrap();
 
@@ -1602,14 +1612,14 @@ mod tests {
             3,
             serde_json::json!({
                 "root": w1_dir.to_string_lossy(),
-                "queries": ["KULESIK2026", "KULESEYREK7731"],
+                "queries": ["FREQ_TOKEN_2026", "RARE_TOKEN_7731"],
                 "maxHitsPerFile": 5,
                 "maxHits": 40,
                 "maxChars": 4000
             }),
         );
         let w1_tsv = w1_res["hitsTsv"].as_str().unwrap();
-        assert!(w1_tsv.contains("KULESEYREK7731\t"), "Rare query dropped by maxChars in:\n{}", w1_tsv);
+        assert!(w1_tsv.contains("RARE_TOKEN_7731\t"), "Rare query dropped by maxChars in:\n{}", w1_tsv);
         assert_eq!(w1_res["truncated"], true);
         let warns: Vec<String> = w1_res["warnings"]
             .as_array()
@@ -1619,8 +1629,8 @@ mod tests {
             .collect();
         assert!(warns.iter().any(|w| w.contains("maxChars")), "Expected maxChars warning in {:?}", warns);
         let qstats = w1_res["queryStats"].as_array().unwrap();
-        let st_common = qstats.iter().find(|s| s["query"] == "KULESIK2026").unwrap();
-        let st_rare = qstats.iter().find(|s| s["query"] == "KULESEYREK7731").unwrap();
+        let st_common = qstats.iter().find(|s| s["query"] == "FREQ_TOKEN_2026").unwrap();
+        let st_rare = qstats.iter().find(|s| s["query"] == "RARE_TOKEN_7731").unwrap();
         assert_eq!(st_common["matched"], 36);
         assert!(st_common["returned"].as_u64().unwrap() < 36);
         assert_eq!(st_rare["matched"], 1);

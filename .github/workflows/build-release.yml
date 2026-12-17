@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional release tag to publish (e.g. v1.4.0)'
+        description: 'Optional release tag to publish (e.g. v1.4.6)'
         required: false
         default: ''
         type: string
@@ -55,10 +55,12 @@ jobs:
             **100% Offline, Ad-Free Desktop File Explorer, Archive Studio, Content Search, Disk X-Ray, Safe Cleaner & Built-in AI MCP Server** — built with Tauri 2, Rust, and React.
 
             ### Highlights in ${{ steps.meta.outputs.tag }}
+            - **Redesigned Navigation**: Collapsible left sidebar (`64px` / `220px`) with bottom-left pinned **Settings & Diagnostics** icon.
+            - **PDFium Native PDF Reader & Streaming Excel**: Bundled SHA-256 verified `pdfium.dll` on Windows for reliable embedded-font PDF text extraction, low-RAM streaming `.xlsx` content scanning (~27 MB peak), structured `.msg`/`.eml` email parsing & safe attachment extraction, and explicit document coverage reporting (`filesContentSearched`, `filesUnreadable`, `pdfEngine`).
             - **Dual-Pane Explorer & QuickLook (`Space`)**: Natural sort, drag-and-drop, Batch Rename, Folder Diff, BLAKE3 hashes, and instant offline preview for images, PDF, Excel, Word, PowerPoint, Markdown, code, audio, and archives.
             - **Built-in Archive Studio**: Create AES-256 encrypted `.zip` / `.7z` (LZMA2), `.tar.gz`, and Split Volumes (`.001`); inspect, integrity-test, preview in-archive files, convert formats, and extract `.zip`, `.7z`, `.rar`, `.tar.*`, `.iso`, `.cab`, and `.001`.
             - **Content Search, Disk X-Ray & Safe Cleaner**: OneDrive cloud-stub guard (`0 B` local tracking), protected OS path lock, 3-stage parallel BLAKE3 duplicate finder, System Monitor & File Lock Finder.
-            - **Built-in AI MCP Server (`--mcp`)**: Run the same binary as a stdio JSON-RPC 2.0 MCP server (`--read-only`, `--allowed-roots`, zero overwrite) with copy-ready JSON/CLI snippets in **Settings**.
+            - **Built-in AI MCP Server (`--mcp`)**: Run the same binary as a stdio JSON-RPC 2.0 MCP server (**14** read-only / **17** full tools, `--allowed-roots`, zero overwrite) — now with multi-query `find_in_documents` (fair round-robin hit & `maxChars` budgeting, per-query `queryStats`, explicit `truncated` & `warnings`), plus copy-ready JSON/CLI snippets in **Settings**.
 
             ### Checksum Verification (`SHA256SUMS.txt`)
             - **Windows (PowerShell):** `Get-FileHash ".\File Studio_*_x64-setup.exe" -Algorithm SHA256`
@@ -87,9 +89,6 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test
-      - name: Run Rust unit tests
-        working-directory: src-tauri
-        run: cargo test
       - name: Bundle PDFium DLL for Windows PDF text extraction
         shell: pwsh
         run: |
@@ -102,12 +101,17 @@ jobs:
           if ($actualHash -ne $expectedHash) {
             throw "Unexpected pdfium.dll SHA-256: $actualHash (expected $expectedHash)"
           }
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        env:
+          FILE_STUDIO_PDFIUM_PATH: ${{ github.workspace }}\src-tauri\resources\pdfium.dll
+        run: cargo test
       - name: Build Windows Installer (NSIS)
-        run: npm run tauri build
+        run: npx tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis
       - name: Smoke Test Native MCP (--mcp)
         shell: pwsh
         run: |
-          $env:PATH = "$PWD\src-tauri\resources;$env:PATH"
+          Copy-Item -Force 'src-tauri\resources\pdfium.dll' 'src-tauri\target\release\pdfium.dll'
           $exe = "$PWD\src-tauri\target\release\file-studio.exe"
           python -c "
           import json, subprocess, sys
