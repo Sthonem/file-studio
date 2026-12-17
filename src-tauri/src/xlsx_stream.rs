@@ -1,4 +1,4 @@
-use crate::doc_ops::{build_context_snippet, col_idx_to_letters, DocHit};
+use crate::doc_ops::{col_idx_to_letters, DocHit, PerFileHitTracker};
 use crate::search::{make_snippet, SearchMatcher};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader as XmlReader;
@@ -24,6 +24,7 @@ pub(crate) struct XlsxFindMultiOut {
     pub sheets_searched: usize,
     pub sheets_beyond_limit: usize,
     pub sheets_row_truncated: bool,
+    pub per_file_cap_hit: bool,
     pub hits: Vec<DocHit>,
 }
 
@@ -476,6 +477,7 @@ pub(crate) fn stream_xlsx_find_multi(
     context_chars: usize,
     max_sheets: Option<usize>,
     max_rows_per_sheet: Option<usize>,
+    skip_queries: &[bool],
 ) -> Result<XlsxFindMultiOut, ()> {
     let file = File::open(path).map_err(|_| ())?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|_| ())?;
@@ -486,33 +488,40 @@ pub(crate) fn stream_xlsx_find_multi(
     let beyond = sheets.len().saturating_sub(take_sheets);
     let mut sheets_searched = 0usize;
     let mut sheets_row_truncated = false;
-    let mut hits: Vec<DocHit> = Vec::new();
+    let mut tracker = PerFileHitTracker::new(matchers.len(), max_hits_per_file, skip_queries);
 
     for (sname, target) in sheets.into_iter().take(take_sheets) {
         sheets_searched += 1;
         let Some(zf) = open_zip_entry_ci(&mut archive, &target) else {
             continue;
         };
-        if hits.len() >= max_hits_per_file {
+        if tracker.all_capped() {
+            tracker.mark_early_stop();
             continue;
         }
         let trunc = stream_sheet_rows(zf, &shared, max_rows_per_sheet, |_rnum, cref, val| {
-            for (q_str, m) in matchers {
+            if tracker.all_capped() {
+                tracker.mark_early_stop();
+                return false;
+            }
+            for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                if tracker.is_skipped(qi) {
+                    continue;
+                }
                 if let Some((s, e)) = m.find_span(val) {
-                    if hits.len() < max_hits_per_file {
-                        hits.push(DocHit {
-                            query: q_str.clone(),
-                            path: disp_path.to_string(),
-                            location: format!("{}!{}", sname, cref),
-                            snippet: build_context_snippet(val, s, e, context_chars),
-                        });
-                    }
-                    if hits.len() >= max_hits_per_file {
-                        return false;
-                    }
+                    tracker.record_hit(
+                        qi,
+                        disp_path,
+                        context_chars,
+                        q_str,
+                        format!("{}!{}", sname, cref),
+                        val,
+                        s,
+                        e,
+                    );
                 }
             }
-            hits.len() < max_hits_per_file
+            true
         })?;
         if trunc {
             sheets_row_truncated = true;
@@ -523,6 +532,7 @@ pub(crate) fn stream_xlsx_find_multi(
         sheets_searched,
         sheets_beyond_limit: beyond,
         sheets_row_truncated,
-        hits,
+        per_file_cap_hit: tracker.cap_truncated,
+        hits: tracker.hits,
     })
 }

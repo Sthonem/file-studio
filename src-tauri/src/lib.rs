@@ -1207,7 +1207,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
         let ver = init_resp["result"]["serverInfo"]["version"].as_str().unwrap();
-        assert!(ver.starts_with("1.4.3+"), "Unexpected version: {}", ver);
+        assert!(ver.starts_with("1.4.4+"), "Unexpected version: {}", ver);
 
         // E7: batch sha256 + blake3
         let hash_req = serde_json::json!({
@@ -1462,5 +1462,122 @@ mod tests {
         assert!(tsv.contains("Sheet1!AA50000"), "Expected AA50000 coord in {}", tsv);
         assert!(!tsv.contains("SHOULD_BE_IGNORED_RPH"));
         assert!(!tsv.contains("SKIP_FORMULA_EXPR"));
+    }
+
+    #[test]
+    fn test_multi_query_per_file_cap_fairness_and_truncation() {
+        let tmp = TempDir::new("fs_multi_query_cap");
+
+        // 1. TXT with 12 occurrences of COMMON_TOKEN followed by 1 RARE_TARGET_42
+        let mut txt_lines = Vec::new();
+        for i in 1..=12 {
+            txt_lines.push(format!("Line {} has COMMON_TOKEN here", i));
+        }
+        txt_lines.push("Line 13 contains RARE_TARGET_42 at the end".to_string());
+        fs::write(tmp.path.join("sample.txt"), txt_lines.join("\n")).unwrap();
+
+        // 2. PDF with 12 pages/lines of COMMON_TOKEN followed by RARE_TARGET_42 on page 2
+        let mut p1_lines = Vec::new();
+        for i in 1..=12 {
+            p1_lines.push(format!("Row {} COMMON_TOKEN", i));
+        }
+        write_synthetic_text_pdf(
+            &tmp.path.join("sample.pdf"),
+            &[&p1_lines.join(" "), "Tail page has RARE_TARGET_42 needle"],
+        );
+
+        // 3. XLSX with 12 rows of COMMON_TOKEN followed by row 13 RARE_TARGET_42
+        let xlsx_path = tmp.path.join("sample.xlsx");
+        {
+            let f = File::create(&xlsx_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+
+            zw.start_file("[Content_Types].xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#).unwrap();
+            zw.start_file("_rels/.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#).unwrap();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            let mut sheet_xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            );
+            for r in 1..=12 {
+                sheet_xml.push_str(&format!(
+                    r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>COMMON_TOKEN row {r}</t></is></c></row>"#,
+                    r = r
+                ));
+            }
+            sheet_xml.push_str(
+                r#"<row r="13"><c r="A13" t="inlineStr"><is><t>RARE_TARGET_42 row 13</t></is></c></row>"#,
+            );
+            sheet_xml.push_str("</sheetData></worksheet>");
+            zw.write_all(sheet_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg = mcp_server::McpConfig::from_roots(true, vec![tmp.path.to_string_lossy().to_string()]);
+        let call_tool = |id: u64, arguments: serde_json::Value| -> serde_json::Value {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "find_in_documents", "arguments": arguments }
+            })
+            .to_string();
+            let resp = mcp_server::handle_mcp_request(&req, &cfg).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "Tool failed: {}", resp);
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // Multi-query with tight per-file cap (2): COMMON_TOKEN must be capped at 2/file (6 total),
+        // RARE_TARGET_42 must NOT be starved and must match in all 3 files (3 total), and truncated=true.
+        let multi = call_tool(
+            1,
+            serde_json::json!({
+                "root": tmp.path.to_string_lossy(),
+                "queries": ["COMMON_TOKEN", "RARE_TARGET_42"],
+                "maxHitsPerFile": 2,
+                "maxHits": 12
+            }),
+        );
+        let tsv = multi["hitsTsv"].as_str().unwrap();
+        let common_hits: Vec<&str> = tsv.lines().filter(|l| l.starts_with("COMMON_TOKEN\t")).collect();
+        let rare_hits: Vec<&str> = tsv.lines().filter(|l| l.starts_with("RARE_TARGET_42\t")).collect();
+        assert_eq!(common_hits.len(), 6, "Expected 2 COMMON_TOKEN hits per file in:\n{}", tsv);
+        assert_eq!(rare_hits.len(), 3, "Expected all 3 RARE_TARGET_42 hits (xlsx, pdf, txt) in:\n{}", tsv);
+        assert_eq!(multi["truncated"], true);
+        assert!(!multi["warnings"].as_array().unwrap().is_empty());
+
+        // Single uncapped rare query must return 3 hits with truncated=false
+        let single_rare = call_tool(
+            2,
+            serde_json::json!({
+                "root": tmp.path.to_string_lossy(),
+                "queries": ["RARE_TARGET_42"],
+                "maxHitsPerFile": 5,
+                "maxHits": 20
+            }),
+        );
+        assert_eq!(single_rare["matchedCount"], 3);
+        assert_eq!(single_rare["truncated"], false);
     }
 }

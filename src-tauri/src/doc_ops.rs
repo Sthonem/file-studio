@@ -1948,6 +1948,7 @@ pub(crate) fn build_context_snippet(text: &str, start: usize, end: usize, ctx_ch
 struct PerFileScanResult {
     hits: Vec<DocHit>,
     content_searched: bool,
+    per_file_cap_hit: bool,
     unreadable_ext: Option<String>,
     skipped_unsupported_ext: Option<String>,
     pdf_engine: Option<&'static str>,
@@ -1961,24 +1962,81 @@ struct PerFileScanResult {
     plain_bytes_truncated: bool,
 }
 
-fn push_doc_hit(
-    hits: &mut Vec<DocHit>,
-    max_per_file: usize,
-    disp_path: &str,
-    ctx_chars: usize,
-    query: &str,
-    loc: String,
-    hay: &str,
-    s: usize,
-    e: usize,
-) {
-    if hits.len() < max_per_file {
-        hits.push(DocHit {
-            query: query.to_string(),
-            path: disp_path.to_string(),
-            location: loc,
-            snippet: build_context_snippet(hay, s, e, ctx_chars),
-        });
+pub(crate) struct PerFileHitTracker {
+    pub(crate) hits: Vec<DocHit>,
+    counts: Vec<usize>,
+    globally_skipped: Vec<bool>,
+    max_per_query: usize,
+    pub(crate) cap_truncated: bool,
+}
+
+impl PerFileHitTracker {
+    pub(crate) fn new(query_count: usize, max_per_query: usize, skip_queries: &[bool]) -> Self {
+        let mut counts = vec![0usize; query_count];
+        let mut globally_skipped = vec![false; query_count];
+        for qi in 0..query_count {
+            if skip_queries.get(qi).copied().unwrap_or(false) {
+                counts[qi] = max_per_query;
+                globally_skipped[qi] = true;
+            }
+        }
+        Self {
+            hits: Vec::new(),
+            counts,
+            globally_skipped,
+            max_per_query,
+            cap_truncated: false,
+        }
+    }
+
+    pub(crate) fn is_skipped(&self, qi: usize) -> bool {
+        self.globally_skipped.get(qi).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn remaining_for(&self, qi: usize) -> usize {
+        self.max_per_query.saturating_sub(self.counts[qi])
+    }
+
+    pub(crate) fn all_capped(&self) -> bool {
+        !self.counts.is_empty() && self.counts.iter().all(|&c| c >= self.max_per_query)
+    }
+
+    pub(crate) fn mark_early_stop(&mut self) {
+        if self
+            .counts
+            .iter()
+            .enumerate()
+            .any(|(i, &c)| !self.globally_skipped[i] && c >= self.max_per_query)
+        {
+            self.cap_truncated = true;
+        }
+    }
+
+    pub(crate) fn record_hit(
+        &mut self,
+        qi: usize,
+        disp_path: &str,
+        ctx_chars: usize,
+        query: &str,
+        loc: String,
+        hay: &str,
+        s: usize,
+        e: usize,
+    ) {
+        if self.globally_skipped[qi] {
+            return;
+        }
+        if self.counts[qi] < self.max_per_query {
+            self.counts[qi] += 1;
+            self.hits.push(DocHit {
+                query: query.to_string(),
+                path: disp_path.to_string(),
+                location: loc,
+                snippet: build_context_snippet(hay, s, e, ctx_chars),
+            });
+        } else {
+            self.cap_truncated = true;
+        }
     }
 }
 
@@ -1988,9 +2046,11 @@ fn scan_single_file_multi(
     ext: &str,
     matchers: &[(String, SearchMatcher)],
     params: &FindInDocsParams,
+    skip_queries: &[bool],
 ) -> PerFileScanResult {
     let mut res = PerFileScanResult::default();
     let max_per_file = params.max_hits_per_file;
+    let mut tracker = PerFileHitTracker::new(matchers.len(), max_per_file, skip_queries);
 
     match ext {
         "txt" | "md" | "json" | "csv" | "tsv" | "xml" | "html" | "htm" | "log" | "yml"
@@ -2006,13 +2066,14 @@ fn scan_single_file_multi(
             let mut bytes_read = 0usize;
             let mut line_no = 0usize;
             loop {
-                if res.hits.len() >= max_per_file {
-                    break;
-                }
                 line_buf.clear();
                 match reader.read_until(b'\n', &mut line_buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if tracker.all_capped() {
+                            tracker.mark_early_stop();
+                            break;
+                        }
                         if let Some(limit) = params.max_plain_read_bytes {
                             if bytes_read >= limit {
                                 res.plain_bytes_truncated = true;
@@ -2027,15 +2088,22 @@ fn scan_single_file_multi(
                         line_no += 1;
                         let line_cow = String::from_utf8_lossy(&line_buf);
                         let line = line_cow.trim_end_matches(['\r', '\n']);
-                        for (q_str, m) in matchers {
-                            for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
-                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("l.{}", line_no), line, s, e);
-                                if res.hits.len() >= max_per_file {
-                                    break;
-                                }
+                        for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                            if tracker.is_skipped(qi) {
+                                continue;
                             }
-                            if res.hits.len() >= max_per_file {
-                                break;
+                            let want = tracker.remaining_for(qi).saturating_add(1);
+                            for (s, e) in find_all_spans(m, line, want) {
+                                tracker.record_hit(
+                                    qi,
+                                    disp_path,
+                                    params.context_chars,
+                                    q_str,
+                                    format!("l.{}", line_no),
+                                    line,
+                                    s,
+                                    e,
+                                );
                             }
                         }
                     }
@@ -2049,6 +2117,8 @@ fn scan_single_file_multi(
                 }
             }
             res.content_searched = true;
+            res.hits = tracker.hits;
+            res.per_file_cap_hit = tracker.cap_truncated;
         }
         "pdf" => {
             let mut total_non_ws = 0usize;
@@ -2064,20 +2134,29 @@ fn scan_single_file_multi(
                         pages_no_text += 1;
                         return true;
                     }
-                    if res.hits.len() < max_per_file {
-                        for (q_str, m) in matchers {
-                            for (s, e) in find_all_spans(m, &txt, max_per_file - res.hits.len()) {
-                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("s.{}", pno), &txt, s, e);
-                                if res.hits.len() >= max_per_file {
-                                    break;
-                                }
-                            }
-                            if res.hits.len() >= max_per_file {
-                                break;
-                            }
+                    if tracker.all_capped() {
+                        tracker.mark_early_stop();
+                        return false;
+                    }
+                    for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                        if tracker.is_skipped(qi) {
+                            continue;
+                        }
+                        let want = tracker.remaining_for(qi).saturating_add(1);
+                        for (s, e) in find_all_spans(m, &txt, want) {
+                            tracker.record_hit(
+                                qi,
+                                disp_path,
+                                params.context_chars,
+                                q_str,
+                                format!("s.{}", pno),
+                                &txt,
+                                s,
+                                e,
+                            );
                         }
                     }
-                    res.hits.len() < max_per_file
+                    true
                 },
             );
             match walk_res {
@@ -2087,6 +2166,8 @@ fn scan_single_file_multi(
                     res.pdf_pages_searched = summary.pages_visited;
                     res.pdf_pages_no_text = pages_no_text;
                     res.pdf_pages_beyond_limit = summary.pages_beyond_limit;
+                    res.hits = tracker.hits;
+                    res.per_file_cap_hit = tracker.cap_truncated;
                     if summary.total_pages > 0 && res.hits.is_empty() && total_non_ws < 20 {
                         res.pdf_scanned_no_text = true;
                     }
@@ -2105,11 +2186,13 @@ fn scan_single_file_multi(
                 params.context_chars,
                 params.max_sheets,
                 params.max_rows_per_sheet,
+                skip_queries,
             ) {
                 res.content_searched = true;
                 res.sheets_searched = st.sheets_searched;
                 res.sheets_beyond_limit = st.sheets_beyond_limit;
                 res.sheets_row_truncated = st.sheets_row_truncated;
+                res.per_file_cap_hit = st.per_file_cap_hit;
                 res.hits = st.hits;
                 return res;
             }
@@ -2134,26 +2217,34 @@ fn scan_single_file_multi(
                 if total_rows > take_rows {
                     res.sheets_row_truncated = true;
                 }
-                if res.hits.len() >= max_per_file {
+                if tracker.all_capped() {
+                    tracker.mark_early_stop();
                     continue;
                 }
                 for (r0, row) in range.rows().take(take_rows).enumerate() {
-                    if res.hits.len() >= max_per_file {
+                    if tracker.all_capped() {
+                        tracker.mark_early_stop();
                         break;
                     }
                     for (c0, cell) in row.iter().enumerate() {
                         if cell.is_empty() {
                             continue;
                         }
+                        if tracker.all_capped() {
+                            tracker.mark_early_stop();
+                            break;
+                        }
                         let cell_str = format_calamine_cell(cell);
                         if cell_str.is_empty() {
                             continue;
                         }
-                        for (q_str, m) in matchers {
+                        for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                            if tracker.is_skipped(qi) {
+                                continue;
+                            }
                             if let Some((s, e)) = m.find_span(&cell_str) {
-                                push_doc_hit(
-                                    &mut res.hits,
-                                    max_per_file,
+                                tracker.record_hit(
+                                    qi,
                                     disp_path,
                                     params.context_chars,
                                     q_str,
@@ -2162,17 +2253,13 @@ fn scan_single_file_multi(
                                     s,
                                     e,
                                 );
-                                if res.hits.len() >= max_per_file {
-                                    break;
-                                }
                             }
-                        }
-                        if res.hits.len() >= max_per_file {
-                            break;
                         }
                     }
                 }
             }
+            res.hits = tracker.hits;
+            res.per_file_cap_hit = tracker.cap_truncated;
         }
         "xls" | "xlsb" | "ods" => {
             let _guard = crate::xlsx_stream::CALAMINE_EXCEL_LOCK.lock().ok();
@@ -2196,26 +2283,34 @@ fn scan_single_file_multi(
                 if total_rows > take_rows {
                     res.sheets_row_truncated = true;
                 }
-                if res.hits.len() >= max_per_file {
+                if tracker.all_capped() {
+                    tracker.mark_early_stop();
                     continue;
                 }
                 for (r0, row) in range.rows().take(take_rows).enumerate() {
-                    if res.hits.len() >= max_per_file {
+                    if tracker.all_capped() {
+                        tracker.mark_early_stop();
                         break;
                     }
                     for (c0, cell) in row.iter().enumerate() {
                         if cell.is_empty() {
                             continue;
                         }
+                        if tracker.all_capped() {
+                            tracker.mark_early_stop();
+                            break;
+                        }
                         let cell_str = format_calamine_cell(cell);
                         if cell_str.is_empty() {
                             continue;
                         }
-                        for (q_str, m) in matchers {
+                        for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                            if tracker.is_skipped(qi) {
+                                continue;
+                            }
                             if let Some((s, e)) = m.find_span(&cell_str) {
-                                push_doc_hit(
-                                    &mut res.hits,
-                                    max_per_file,
+                                tracker.record_hit(
+                                    qi,
                                     disp_path,
                                     params.context_chars,
                                     q_str,
@@ -2224,38 +2319,44 @@ fn scan_single_file_multi(
                                     s,
                                     e,
                                 );
-                                if res.hits.len() >= max_per_file {
-                                    break;
-                                }
                             }
-                        }
-                        if res.hits.len() >= max_per_file {
-                            break;
                         }
                     }
                 }
             }
+            res.hits = tracker.hits;
+            res.per_file_cap_hit = tracker.cap_truncated;
         }
         "docx" => {
             match extract_docx_text(path, 2_000_000) {
                 Ok(txt) => {
                     res.content_searched = true;
                     for (idx, line) in txt.lines().enumerate() {
-                        if res.hits.len() >= max_per_file {
+                        if tracker.all_capped() {
+                            tracker.mark_early_stop();
                             break;
                         }
-                        for (q_str, m) in matchers {
-                            for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
-                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, format!("p.{}", idx + 1), line, s, e);
-                                if res.hits.len() >= max_per_file {
-                                    break;
-                                }
+                        for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                            if tracker.is_skipped(qi) {
+                                continue;
                             }
-                            if res.hits.len() >= max_per_file {
-                                break;
+                            let want = tracker.remaining_for(qi).saturating_add(1);
+                            for (s, e) in find_all_spans(m, line, want) {
+                                tracker.record_hit(
+                                    qi,
+                                    disp_path,
+                                    params.context_chars,
+                                    q_str,
+                                    format!("p.{}", idx + 1),
+                                    line,
+                                    s,
+                                    e,
+                                );
                             }
                         }
                     }
+                    res.hits = tracker.hits;
+                    res.per_file_cap_hit = tracker.cap_truncated;
                 }
                 Err(_) => {
                     res.unreadable_ext = Some(".docx".to_string());
@@ -2266,17 +2367,26 @@ fn scan_single_file_multi(
             match extract_pptx_text(path, 2_000_000) {
                 Ok(txt) => {
                     res.content_searched = true;
-                    for (q_str, m) in matchers {
-                        for (s, e) in find_all_spans(m, &txt, max_per_file - res.hits.len()) {
-                            push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, "sl".to_string(), &txt, s, e);
-                            if res.hits.len() >= max_per_file {
-                                break;
-                            }
+                    for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                        if tracker.is_skipped(qi) {
+                            continue;
                         }
-                        if res.hits.len() >= max_per_file {
-                            break;
+                        let want = tracker.remaining_for(qi).saturating_add(1);
+                        for (s, e) in find_all_spans(m, &txt, want) {
+                            tracker.record_hit(
+                                qi,
+                                disp_path,
+                                params.context_chars,
+                                q_str,
+                                "sl".to_string(),
+                                &txt,
+                                s,
+                                e,
+                            );
                         }
                     }
+                    res.hits = tracker.hits;
+                    res.per_file_cap_hit = tracker.cap_truncated;
                 }
                 Err(_) => {
                     res.unreadable_ext = Some(".pptx".to_string());
@@ -2288,26 +2398,36 @@ fn scan_single_file_multi(
                 Ok(txt) => {
                     res.content_searched = true;
                     for (idx, line) in txt.lines().enumerate() {
-                        if res.hits.len() >= max_per_file {
+                        if tracker.all_capped() {
+                            tracker.mark_early_stop();
                             break;
                         }
-                        for (q_str, m) in matchers {
-                            for (s, e) in find_all_spans(m, line, max_per_file - res.hits.len()) {
-                                let loc = if idx <= 5 {
-                                    "mail:header".to_string()
-                                } else {
-                                    format!("mail:l.{}", idx + 1)
-                                };
-                                push_doc_hit(&mut res.hits, max_per_file, disp_path, params.context_chars, q_str, loc, line, s, e);
-                                if res.hits.len() >= max_per_file {
-                                    break;
-                                }
+                        for (qi, (q_str, m)) in matchers.iter().enumerate() {
+                            if tracker.is_skipped(qi) {
+                                continue;
                             }
-                            if res.hits.len() >= max_per_file {
-                                break;
+                            let loc = if idx <= 5 {
+                                "mail:header".to_string()
+                            } else {
+                                format!("mail:l.{}", idx + 1)
+                            };
+                            let want = tracker.remaining_for(qi).saturating_add(1);
+                            for (s, e) in find_all_spans(m, line, want) {
+                                tracker.record_hit(
+                                    qi,
+                                    disp_path,
+                                    params.context_chars,
+                                    q_str,
+                                    loc.clone(),
+                                    line,
+                                    s,
+                                    e,
+                                );
                             }
                         }
                     }
+                    res.hits = tracker.hits;
+                    res.per_file_cap_hit = tracker.cap_truncated;
                 }
                 Err(_) => {
                     res.unreadable_ext = Some(format!(".{}", ext));
@@ -2479,16 +2599,26 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
     let chunk_size = 16usize;
     let mut all_hits: Vec<DocHit> = Vec::new();
     let mut skipped_scanned_pdf_count = 0usize;
+    let mut per_file_cap_files = 0usize;
+    let mut global_query_counts = vec![0usize; matchers.len()];
+    let mut skip_queries = vec![false; matchers.len()];
+    let mut global_cap_truncated = false;
 
     fn merge_per_file_scan(
         coverage: &mut SearchCoverage,
         skipped_scanned_pdf_count: &mut usize,
+        per_file_cap_files: &mut usize,
+        global_query_counts: &mut [usize],
+        matchers: &[(String, SearchMatcher)],
         all_hits: &mut Vec<DocHit>,
         disp: String,
         r: PerFileScanResult,
     ) {
         if r.content_searched {
             coverage.files_content_searched += 1;
+        }
+        if r.per_file_cap_hit {
+            *per_file_cap_files += 1;
         }
         if let Some(bad_ext) = r.unreadable_ext {
             coverage.files_unreadable += 1;
@@ -2527,11 +2657,15 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
             push_sample(&mut coverage.plain_bytes_truncated_samples, disp);
         }
         for h in r.hits {
+            if let Some(qi) = matchers.iter().position(|(q, _)| q == &h.query) {
+                global_query_counts[qi] += 1;
+            }
             all_hits.push(h);
         }
     }
 
-    for chunk in normal_files.chunks(chunk_size) {
+    let normal_chunks: Vec<&[(PathBuf, String, String)]> = normal_files.chunks(chunk_size).collect();
+    for (ci, chunk) in normal_chunks.iter().enumerate() {
         if let Some(budget) = params.time_budget_ms {
             if t0.elapsed().as_millis() as u64 >= budget {
                 incomplete = true;
@@ -2541,7 +2675,7 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
         let chunk_res: Vec<(String, PerFileScanResult)> = chunk
             .par_iter()
             .map(|(p, disp, ext)| {
-                let r = scan_single_file_multi(p, disp, ext, &matchers, &params);
+                let r = scan_single_file_multi(p, disp, ext, &matchers, &params, &skip_queries);
                 (disp.clone(), r)
             })
             .collect();
@@ -2550,44 +2684,89 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
             merge_per_file_scan(
                 &mut coverage,
                 &mut skipped_scanned_pdf_count,
+                &mut per_file_cap_files,
+                &mut global_query_counts,
+                &matchers,
                 &mut all_hits,
                 disp,
                 r,
             );
         }
-        if all_hits.len() >= params.max_hits {
+        for qi in 0..skip_queries.len() {
+            if global_query_counts[qi] >= params.max_hits {
+                skip_queries[qi] = true;
+            }
+        }
+        let has_more_files = ci + 1 < normal_chunks.len() || !large_files.is_empty();
+        if has_more_files && skip_queries.iter().any(|&s| s) {
+            global_cap_truncated = true;
+        }
+        if skip_queries.iter().all(|&s| s) {
             break;
         }
     }
 
     // Large files (>10 MiB) run serially one-by-one so concurrent buffers never spike memory
-    if !incomplete && all_hits.len() < params.max_hits {
-        for (p, disp, ext) in large_files {
+    if !incomplete && !skip_queries.iter().all(|&s| s) {
+        for (li, (p, disp, ext)) in large_files.iter().enumerate() {
             if let Some(budget) = params.time_budget_ms {
                 if t0.elapsed().as_millis() as u64 >= budget {
                     incomplete = true;
                     break;
                 }
             }
-            let r = scan_single_file_multi(&p, &disp, &ext, &matchers, &params);
+            let r = scan_single_file_multi(p, disp, ext, &matchers, &params, &skip_queries);
             merge_per_file_scan(
                 &mut coverage,
                 &mut skipped_scanned_pdf_count,
+                &mut per_file_cap_files,
+                &mut global_query_counts,
+                &matchers,
                 &mut all_hits,
-                disp,
+                disp.clone(),
                 r,
             );
-            if all_hits.len() >= params.max_hits {
+            for qi in 0..skip_queries.len() {
+                if global_query_counts[qi] >= params.max_hits {
+                    skip_queries[qi] = true;
+                }
+            }
+            let has_more_large = li + 1 < large_files.len();
+            if has_more_large && skip_queries.iter().any(|&s| s) {
+                global_cap_truncated = true;
+            }
+            if skip_queries.iter().all(|&s| s) {
                 break;
             }
         }
     }
 
     let total_found = all_hits.len();
-    let mut hit_truncated = false;
+    let mut hit_truncated = global_cap_truncated || per_file_cap_files > 0;
     if all_hits.len() > params.max_hits {
-        all_hits.truncate(params.max_hits);
         hit_truncated = true;
+        // Round-robin across query buckets so a high-frequency query cannot crowd out rare queries.
+        let mut buckets: Vec<std::collections::VecDeque<DocHit>> =
+            (0..matchers.len()).map(|_| std::collections::VecDeque::new()).collect();
+        for h in all_hits.drain(..) {
+            let qi = matchers.iter().position(|(q, _)| q == &h.query).unwrap_or(0);
+            buckets[qi].push_back(h);
+        }
+        while all_hits.len() < params.max_hits {
+            let mut progressed = false;
+            for b in &mut buckets {
+                if let Some(h) = b.pop_front() {
+                    all_hits.push(h);
+                    progressed = true;
+                    if all_hits.len() >= params.max_hits {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 
     // Build compact TSV/line representation bounded by maxChars (default 4000)
@@ -2654,6 +2833,18 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
         warnings.push(format!(
             "{} OneDrive bulut taslağı indirilmeden atlandı.",
             coverage.skipped_cloud
+        ));
+    }
+    if per_file_cap_files > 0 {
+        warnings.push(format!(
+            "Dosya/sorgu başına isabet sınırı ({}) {} dosyada doldu; tam sonuç için maxHitsPerFile değerini artırın.",
+            params.max_hits_per_file, per_file_cap_files
+        ));
+    }
+    if global_cap_truncated || total_found > params.max_hits {
+        warnings.push(format!(
+            "Toplam isabet sınırı ({}) dolduğu için sonuçlar kısaltıldı.",
+            params.max_hits
         ));
     }
     if incomplete {
