@@ -400,7 +400,13 @@ describe('File Studio UI integration tests', () => {
     fireEvent.click(screen.getByRole('button', { name: /Sistem & İşlemler/i }));
     expect(await screen.findByText('demo-worker.exe')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Ayarlar & Sistem/i }));
+    const sidebar = screen.getByRole('complementary', { name: /Primary Navigation/i });
+    const settingsBtn = screen.getByRole('button', { name: /Ayarlar & Sistem/i });
+    expect(sidebar.contains(settingsBtn)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /Menüyü Genişlet/i }));
+    expect(screen.getByRole('button', { name: /Menüyü Daralt/i })).toBeInTheDocument();
+
+    fireEvent.click(settingsBtn);
     fireEvent.click(await screen.findByRole('button', { name: /Tanıyı Çalıştır/i }));
     expect(await screen.findByText(/8 \/ 8 kontrol başarılı/i)).toBeInTheDocument();
     expect(await screen.findByText(/14 Araç · Stdio JSON-RPC 2\.0/i)).toBeInTheDocument();

@@ -1207,7 +1207,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
         let ver = init_resp["result"]["serverInfo"]["version"].as_str().unwrap();
-        assert!(ver.starts_with("1.4.4+"), "Unexpected version: {}", ver);
+        assert!(ver.starts_with("1.4.5+"), "Unexpected version: {}", ver);
 
         // E7: batch sha256 + blake3
         let hash_req = serde_json::json!({
