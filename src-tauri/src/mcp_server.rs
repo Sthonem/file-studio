@@ -281,7 +281,7 @@ pub fn tool_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "find_in_documents",
-            "description": "Targeted parallel multi-query search returning ALL hits per file with exact page/cell coordinates (s.90, Sheet18!B47, l.45) and full search coverage breakdown.",
+            "description": "Targeted parallel multi-query search returning up to maxHitsPerFile hits per query per file (default 5, max 100) with exact page/cell coordinates (s.90, Sheet18!B47, l.45), per-query stats, and full search coverage breakdown.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -291,7 +291,7 @@ pub fn tool_definitions(read_only: bool) -> Value {
                     "queries": { "type": "array", "items": { "type": "string" }, "description": "One or more search terms or regexes" },
                     "useRegex": { "type": "boolean" },
                     "caseInsensitive": { "type": "boolean", "description": "Default true (with Turkish case-folding)" },
-                    "maxHitsPerFile": { "type": "integer", "description": "Default 5, max 100" },
+                    "maxHitsPerFile": { "type": "integer", "description": "Max hits per query per file (default 5, max 100)" },
                     "maxHits": { "type": "integer", "description": "Default 40, max 500" },
                     "contextChars": { "type": "integer", "description": "Snippet context length (default 80)" },
                     "maxPagesPerPdf": { "type": "integer" },

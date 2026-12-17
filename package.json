@@ -1,6 +1,6 @@
 {
   "name": "file-studio",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "description": "100% Offline Fast File Explorer, QuickLook Preview, Content Search, Disk X-Ray & Safe Cleaner (Tauri 2 + Rust + React)",
   "type": "module",
   "private": true,

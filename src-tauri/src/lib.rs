@@ -1207,7 +1207,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
         let ver = init_resp["result"]["serverInfo"]["version"].as_str().unwrap();
-        assert!(ver.starts_with("1.4.5+"), "Unexpected version: {}", ver);
+        assert!(ver.starts_with("1.4.6+"), "Unexpected version: {}", ver);
 
         // E7: batch sha256 + blake3
         let hash_req = serde_json::json!({
@@ -1579,5 +1579,51 @@ mod tests {
         );
         assert_eq!(single_rare["matchedCount"], 3);
         assert_eq!(single_rare["truncated"], false);
+
+        // W1: 36 files with frequent token + 1 trailing file with rare token under default maxHits=40 & maxChars=4000
+        let w1_dir = tmp.path.join("w1_chars_budget");
+        fs::create_dir_all(&w1_dir).unwrap();
+        let pad_before = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+        let pad_after = "omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta";
+        for i in 1..=36 {
+            fs::write(
+                w1_dir.join(format!("f{:02}.txt", i)),
+                format!("{} KULESIK2026 {}", pad_before, pad_after),
+            )
+            .unwrap();
+        }
+        fs::write(
+            w1_dir.join("z_last.txt"),
+            format!("{} KULESEYREK7731 {}", pad_before, pad_after),
+        )
+        .unwrap();
+
+        let w1_res = call_tool(
+            3,
+            serde_json::json!({
+                "root": w1_dir.to_string_lossy(),
+                "queries": ["KULESIK2026", "KULESEYREK7731"],
+                "maxHitsPerFile": 5,
+                "maxHits": 40,
+                "maxChars": 4000
+            }),
+        );
+        let w1_tsv = w1_res["hitsTsv"].as_str().unwrap();
+        assert!(w1_tsv.contains("KULESEYREK7731\t"), "Rare query dropped by maxChars in:\n{}", w1_tsv);
+        assert_eq!(w1_res["truncated"], true);
+        let warns: Vec<String> = w1_res["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(warns.iter().any(|w| w.contains("maxChars")), "Expected maxChars warning in {:?}", warns);
+        let qstats = w1_res["queryStats"].as_array().unwrap();
+        let st_common = qstats.iter().find(|s| s["query"] == "KULESIK2026").unwrap();
+        let st_rare = qstats.iter().find(|s| s["query"] == "KULESEYREK7731").unwrap();
+        assert_eq!(st_common["matched"], 36);
+        assert!(st_common["returned"].as_u64().unwrap() < 36);
+        assert_eq!(st_rare["matched"], 1);
+        assert_eq!(st_rare["returned"], 1);
     }
 }

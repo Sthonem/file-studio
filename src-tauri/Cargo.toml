@@ -1,6 +1,6 @@
 [package]
 name = "file-studio"
-version = "1.4.5"
+version = "1.4.6"
 description = "100% Offline Fast File Explorer, QuickLook, Content Search, Disk X-Ray & Safe Cleaner"
 authors = ["Sthonem"]
 edition = "2021"

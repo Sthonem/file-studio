@@ -2743,22 +2743,25 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
 
     let total_found = all_hits.len();
     let mut hit_truncated = global_cap_truncated || per_file_cap_files > 0;
-    if all_hits.len() > params.max_hits {
+    if total_found > params.max_hits {
         hit_truncated = true;
-        // Round-robin across query buckets so a high-frequency query cannot crowd out rare queries.
+    }
+    if matchers.len() > 1 && all_hits.len() > 1 {
+        // Always interleave round-robin across query buckets so maxHits OR maxChars truncation stays fair.
+        let cap = params.max_hits.min(all_hits.len());
         let mut buckets: Vec<std::collections::VecDeque<DocHit>> =
             (0..matchers.len()).map(|_| std::collections::VecDeque::new()).collect();
         for h in all_hits.drain(..) {
             let qi = matchers.iter().position(|(q, _)| q == &h.query).unwrap_or(0);
             buckets[qi].push_back(h);
         }
-        while all_hits.len() < params.max_hits {
+        while all_hits.len() < cap {
             let mut progressed = false;
             for b in &mut buckets {
                 if let Some(h) = b.pop_front() {
                     all_hits.push(h);
                     progressed = true;
-                    if all_hits.len() >= params.max_hits {
+                    if all_hits.len() >= cap {
                         break;
                     }
                 }
@@ -2767,21 +2770,29 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
                 break;
             }
         }
+    } else if all_hits.len() > params.max_hits {
+        all_hits.truncate(params.max_hits);
     }
 
     // Build compact TSV/line representation bounded by maxChars (default 4000)
     let mut compact_lines: Vec<String> = Vec::with_capacity(all_hits.len());
+    let mut returned_query_counts = vec![0usize; matchers.len()];
+    let mut chars_truncated = false;
     let mut chars_used = 0usize;
-    let overhead_budget = 650usize;
+    let overhead_budget = 650usize + matchers.len() * 55;
     let body_budget = params.max_chars.saturating_sub(overhead_budget).max(500);
     for h in &all_hits {
         let line = format!("{}\t{}\t{}\t{}", h.query, h.path, h.location, h.snippet);
         let lchars = line.chars().count() + 1;
         if !compact_lines.is_empty() && chars_used + lchars > body_budget {
             hit_truncated = true;
+            chars_truncated = true;
             break;
         }
         chars_used += lchars;
+        if let Some(qi) = matchers.iter().position(|(q, _)| q == &h.query) {
+            returned_query_counts[qi] += 1;
+        }
         compact_lines.push(line);
     }
 
@@ -2847,9 +2858,29 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
             params.max_hits
         ));
     }
+    if chars_truncated {
+        warnings.push(format!(
+            "Çıktı karakter bütçesi ({}) dolduğu için {} isabetten {} tanesi döndürüldü; daha fazla sonuç için maxChars değerini artırın.",
+            params.max_chars,
+            total_found,
+            compact_lines.len()
+        ));
+    }
     if incomplete {
         warnings.push("Zaman bütçesi dolduğu için arama kısmi sonuçlarla durduruldu.".to_string());
     }
+
+    let query_stats: Vec<Value> = matchers
+        .iter()
+        .enumerate()
+        .map(|(qi, (q, _))| {
+            json!({
+                "query": q,
+                "matched": global_query_counts[qi],
+                "returned": returned_query_counts[qi],
+            })
+        })
+        .collect();
 
     Ok(json!({
         "root": root_ref.map(|r| r.to_string_lossy().to_string()),
@@ -2859,6 +2890,7 @@ pub fn find_in_documents(params: FindInDocsParams) -> Result<Value, String> {
         "incomplete": incomplete,
         "elapsedMs": t0.elapsed().as_millis() as u64,
         "hitsTsv": compact_lines.join("\n"),
+        "queryStats": query_stats,
         "warnings": warnings,
         "coverage": coverage,
     }))
